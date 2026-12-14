@@ -18,7 +18,7 @@ test('overlapping standalone bookings, Google Meet retries, Garbhika emails, res
   process.env.BREVO_API_KEY = 'test-api-key'
   process.env.BREVO_SENDER_EMAIL = 'sessions@garbhika.test'
   process.env.CLIENT_URL = 'https://garbhika.test'
-  const db = await MongoMemoryServer.create({ instance: { args: ['--nounixsocket'] } })
+  const db = await MongoMemoryServer.create({ instance: { args: (process.platform === 'win32' ? [] : ['--nounixsocket']) } })
   t.after(async () => { await mongoose.disconnect(); await db.stop() })
   await mongoose.connect(db.getUri())
   await Promise.all([Booking, User, Availability, Expert, Job, Mother, Notification, Service].map(model => model.init()))
