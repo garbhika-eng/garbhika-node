@@ -31,6 +31,7 @@ const userSchema = new mongoose.Schema(
       enum: ['brevo', 'development', 'admin', null],
       default: null,
     },
+    googleSubject: { type: String, select: false },
     tokenVersion: { type: Number, default: 0 },
     termsAcceptedAt: Date,
     termsVersion: String,
@@ -55,6 +56,7 @@ const userSchema = new mongoose.Schema(
   { timestamps: true },
 )
 userSchema.index({ adminUsername: 1 }, { unique: true, partialFilterExpression: { adminUsername: { $type: 'string' } } })
+userSchema.index({ googleSubject: 1 }, { unique: true, partialFilterExpression: { googleSubject: { $type: 'string' } } })
 userSchema.methods.verifyPassword = function (password) {
   return bcrypt.compare(password, this.passwordHash)
 }

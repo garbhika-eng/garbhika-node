@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { Router } from 'express'
 import { issueSession, rotateSession, clearCookie, hash } from '../care/security.js'
 import { Refresh } from '../care/models.js'
@@ -20,7 +21,110 @@ import {
   issueOtp,
   otpDigest,
 } from '../services/verification.js'
+import { authoritativeGoogleEmail, googleLoginClientId, verifyGoogleCredential } from '../services/google-login.js'
 const router = Router()
+
+router.get('/google/config', (_req, res) => {
+  res.set('Cache-Control', 'no-store').json({ clientId: googleLoginClientId() })
+})
+
+async function beginRegistrationVerification(user, res) {
+  const { email } = user
+  const challenge = challengeFor(user)
+  try {
+    const delivery = await issueOtp(user)
+    res
+      .status(201)
+      .json({ verificationRequired: true, challenge, email, ...delivery })
+  } catch {
+    res.status(201).json({
+      verificationRequired: true,
+      challenge,
+      email,
+      deliveryFailed: true,
+      devBypassAvailable: developmentBypass(),
+      message: 'Account created. Use Resend code to retry email delivery.',
+    })
+  }
+}
+
+router.post('/google', async (req, res) => {
+  const origins = (process.env.CLIENT_URL || 'http://localhost:5173').split(',').map(origin => origin.trim())
+  assert(origins.includes(req.get('origin')) && req.is('application/json'), 'Origin not allowed.', 403)
+
+  const clientId = googleLoginClientId()
+  assert(clientId, 'Google sign-in is currently unavailable. Use your email and password.', 503)
+  const claims = await verifyGoogleCredential(req.body.credential, clientId)
+  if (req.body.mode === 'signup') {
+    assert(req.body.acceptTerms === true, 'Please accept the terms and privacy policy.')
+    const email = authoritativeGoogleEmail(claims)
+    assert(email, 'Use a verified Gmail or Google Workspace address, or sign up with email and password.')
+    assert(email !== (process.env.ADMIN_EMAIL || '').trim().toLowerCase(),
+      'This email cannot be used for customer signup.', 409)
+    const conflict = 'An account with this email already exists. Sign in to continue.'
+    assert(!(await User.exists({ $or: [{ email }, { googleSubject: claims.sub }] })), conflict, 409)
+    let user
+    try {
+      const name = clean(claims.name).slice(0, 80)
+      user = await User.create({
+        name: name.length >= 2 ? name : 'Garbhika member',
+        email,
+        passwordHash: await User.hashPassword(randomBytes(32).toString('hex')),
+        role: 'mother',
+        googleSubject: claims.sub,
+        emailVerified: false,
+        termsAcceptedAt: new Date(),
+        termsVersion: '2026-10-16',
+      })
+    } catch (error) {
+      if (error.code !== 11000) throw error
+      assert(false, conflict, 409)
+    }
+    return beginRegistrationVerification(user, res)
+  }
+  const eligibleAccount = {
+    role: { $in: ['user', 'mother', 'expert'] },
+    envManagedAdmin: { $ne: true },
+    status: { $nin: ['suspended', 'deleted'] },
+    emailVerified: true,
+    verificationMethod: { $ne: 'development' },
+  }
+  let user = await User.findOneAndUpdate(
+    { ...eligibleAccount, googleSubject: claims.sub },
+    { $set: { lastLoginAt: new Date() } },
+    { returnDocument: 'after' },
+  )
+  const email = authoritativeGoogleEmail(claims)
+  if (!user && email) {
+    try {
+      user = await User.findOneAndUpdate(
+        { ...eligibleAccount, email, $or: [{ googleSubject: { $exists: false } }, { googleSubject: claims.sub }] },
+        { $set: { googleSubject: claims.sub, lastLoginAt: new Date() } },
+        { returnDocument: 'after' },
+      )
+    } catch (error) {
+      if (error.code !== 11000) throw error
+    }
+  }
+  if (!user) {
+    const pending = await User.findOne({
+      role: 'mother',
+      envManagedAdmin: { $ne: true },
+      status: 'active',
+      emailVerified: false,
+      googleSubject: claims.sub,
+    })
+    if (pending) return res.set('Cache-Control', 'no-store').json({
+      verificationRequired: true,
+      challenge: challengeFor(pending),
+      email: pending.email,
+      devBypassAvailable: developmentBypass(),
+    })
+  }
+  assert(user, 'Google sign-in is unavailable for this account. Use your email and password, or create and verify an account first.', 401)
+  res.set('Cache-Control', 'no-store').json(await issueSession(user, res))
+})
+
 router.post('/register', async (req, res) => {
   const name = clean(req.body.name),
     email = clean(req.body.email).toLowerCase(),
@@ -49,7 +153,6 @@ router.post('/register', async (req, res) => {
     'An account with this email already exists. Sign in or reset your password.',
     409,
   )
-  const bypass = developmentBypass()
   const user = await User.create({
     name,
     email,
@@ -61,22 +164,7 @@ router.post('/register', async (req, res) => {
     termsVersion: '2026-10-16',
     marketingOptIn: req.body.marketingOptIn === true,
   })
-  const challenge = challengeFor(user)
-  try {
-    const delivery = await issueOtp(user)
-    res
-      .status(201)
-      .json({ verificationRequired: true, challenge, email, ...delivery })
-  } catch {
-    res.status(201).json({
-      verificationRequired: true,
-      challenge,
-      email,
-      deliveryFailed: true,
-      devBypassAvailable: bypass,
-      message: 'Account created. Use Resend code to retry email delivery.',
-    })
-  }
+  return beginRegistrationVerification(user, res)
 })
 router.post('/login', async (req, res) => {
   const email = clean(req.body.email).toLowerCase(),

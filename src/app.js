@@ -102,7 +102,7 @@ export function createApp() {
   app.use('/api/auth', rateLimit({
     windowMs: 15 * 60 * 1000,
     limit: stagingLoadLimit('GARBHIKA_LOAD_AUTH_LIMIT', 30, 500),
-    skip: req => req.method === 'GET' && req.path === '/me'
+    skip: req => req.method === 'GET' && ['/me', '/google/config'].includes(req.path)
   }), authRoutes)
   app.use('/api',documentRoutes)
   app.use('/api',groupRoutes)
