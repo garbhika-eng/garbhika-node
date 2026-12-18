@@ -12,7 +12,7 @@ import { checkSlot, slotsFor } from '../src/care/booking.js'
 
 test('the fast expert directory avoids Google lookups while live slots honor calendar conflicts and daily limits', { timeout: 90000 }, async t => {
   process.env.JWT_SECRET = 'garbhika-directory-test-secret'
-  const db = await MongoMemoryServer.create({ instance: { args: ['--nounixsocket'] } })
+  const db = await MongoMemoryServer.create({ instance: { args: (process.platform === 'win32' ? [] : ['--nounixsocket']) } })
   t.after(async () => { await mongoose.disconnect(); await db.stop() })
   await mongoose.connect(db.getUri())
   await Promise.all([Booking, User, Availability, Expert, Group, Service].map(model => model.init()))

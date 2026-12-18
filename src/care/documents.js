@@ -10,22 +10,29 @@ import { hasAdminPermission } from '../services/admin-permissions.js'
 const router=Router()
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 const IMAGE_MIME_TYPES = ['image/jpeg', 'image/png']
+const PDF_MIME_TYPE = 'application/pdf'
+const PDF_SIGNATURE = Buffer.from('%PDF-')
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
 let encodingImage = false
 
 function matchesFileType(buffer, mime) {
+  if (mime === PDF_MIME_TYPE) return buffer.subarray(0, PDF_SIGNATURE.length).equals(PDF_SIGNATURE)
   if (mime === 'image/png') return buffer.subarray(0, 8).equals(PNG_SIGNATURE)
   return buffer[0] === 255 && buffer[1] === 216 && buffer[2] === 255
 }
 
-function readImage(body) {
+function readUpload(body, allowPdf) {
   const { base64, mime } = body
-  assert(IMAGE_MIME_TYPES.includes(mime), 'Choose a JPG or PNG image.', 415)
+  assert(
+    IMAGE_MIME_TYPES.includes(mime) || (allowPdf && mime === PDF_MIME_TYPE),
+    allowPdf ? 'Choose a PDF, JPG or PNG file.' : 'Choose a JPG or PNG image.',
+    415
+  )
   assert(typeof base64 === 'string' && /^[A-Za-z0-9+/]*={0,2}$/.test(base64), 'Invalid file encoding.')
   const buffer = Buffer.from(base64, 'base64')
   assert(buffer.length > 0 && buffer.length <= MAX_UPLOAD_BYTES, 'File must be between 1 byte and 10 MB.')
   assert(matchesFileType(buffer, mime), 'The file content does not match its file type.')
-  return { buffer, name: clean(body.name).replace(/[\\/\r\n]/g, '_').slice(0, 150) || 'attachment' }
+  return { buffer, mime, name: clean(body.name).replace(/[\\/\r\n]/g, '_').slice(0, 150) || 'attachment' }
 }
 
 async function normalizeImage(input) {
@@ -45,14 +52,16 @@ async function normalizeImage(input) {
   }
 }
 
-async function uploadImage(req, res) {
-  const file = readImage(req.body)
+async function uploadDocument(req, res, allowPdf) {
+  const file = readUpload(req.body, allowPdf)
   const owner = req.user.id
   assert(await Document.countDocuments({owner}) < 50, 'Document limit reached. Contact support to upload more.', 429)
-  const buffer = await normalizeImage(file.buffer)
+  const isPdf = file.mime === PDF_MIME_TYPE
+  const buffer = isPdf ? file.buffer : await normalizeImage(file.buffer)
   assert(buffer.length <= MAX_UPLOAD_BYTES, 'The processed image exceeds 10 MB. Choose a smaller image.', 413)
-  const name = (file.name.replace(/\.[^.]+$/, '').slice(0, 146) || 'attachment') + '.jpg'
-  const mime = 'image/jpeg'
+  const extension = isPdf ? '.pdf' : '.jpg'
+  const name = (file.name.replace(/\.[^.]+$/, '').slice(0, 146) || 'attachment') + extension
+  const mime = isPdf ? PDF_MIME_TYPE : 'image/jpeg'
   const s3Key = await uploadPrivate(buffer, mime)
   const document = await Document.create({
     owner, name, mime, size: buffer.length,
@@ -61,8 +70,8 @@ async function uploadImage(req, res) {
   res.status(201).json({ document: { _id: document.id, name: document.name, mime: document.mime, size: document.size } })
 }
 
-router.post('/care/documents', requireAuth, uploadImage)
-router.post('/expert/profile/verification-image', requireAuth, requireRole('expert'), uploadImage)
+router.post('/care/documents', requireAuth, (req, res) => uploadDocument(req, res, false))
+router.post('/expert/profile/verification-image', requireAuth, requireRole('expert'), (req, res) => uploadDocument(req, res, true))
 router.get('/care/documents/:id',requireAuth,async(req,res)=>{
  const document=await Document.findById(req.params.id).select('+cipher +s3Key');assert(document,'Document not found.',404)
  let allowed=String(document.owner)===req.user.id

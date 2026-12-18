@@ -29,7 +29,7 @@ before(
     process.env.CLIENT_URL = 'http://localhost:5173'
     db = await MongoMemoryServer.create({
       binary: { version: '7.0.14' },
-      instance: { args: ['--nounixsocket'] },
+      instance: { args: (process.platform === 'win32' ? [] : ['--nounixsocket']) },
     })
     await mongoose.connect(db.getUri())
     await User.init()

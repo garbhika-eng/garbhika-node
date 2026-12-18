@@ -17,7 +17,7 @@ const as=(u,method,path)=>request(app)[method]('/api'+path).set('Authorization',
 const date=new Date(Date.now()+3*86400000).toISOString().slice(0,10)
 before(async()=>{
  process.env.NODE_ENV='development';process.env.CARE_MOCK_PAYMENTS='true';process.env.JWT_SECRET='integration-care-secret-32-characters-long'
- db=await MongoMemoryReplSet.create({binary:{version:'7.0.14'},instanceOpts:[{args:['--nounixsocket']}],replSet:{count:1,storageEngine:'wiredTiger'}})
+ db=await MongoMemoryReplSet.create({binary:{version:'7.0.14'},instanceOpts:[{args:(process.platform === 'win32' ? [] : ['--nounixsocket'])}],replSet:{count:1,storageEngine:'wiredTiger'}})
  await mongoose.connect(db.getUri());await Promise.all([User.init(),Booking.init(),...Object.values(M).filter(m=>m.init).map(m=>m.init())]);app=createApp()
  const make=(role,name)=>User.create({name,email:role+'@care.test',role,passwordHash:'unused',emailVerified:true,status:'active'})
  mother=await make('mother','Test Mother');expert=await make('expert','Test Expert');admin=await make('admin','Test Admin');owner=await make('superadmin','Test Owner')
