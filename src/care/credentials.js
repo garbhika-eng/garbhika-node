@@ -1,3 +1,4 @@
+import {assert} from '../utils/validation.js'
 import {DAY,istDate,validDate} from './policy.js'
 export const credentialTypes=['identity','degree','registration','insurance','other']
 export const requiredCredentials=['identity','degree','registration','insurance']
@@ -41,10 +42,10 @@ export function credentialBlock(profile,now=Date.now()){
 }
 export function validateCredentialInput(input){
  const allowed=[...credentialTypes,'service_qualification']
- if(!allowed.includes(input.kind))throw Object.assign(new Error('Choose a document type.'),{status:400})
- if(input.expiresOn&&!validDate(input.expiresOn))throw Object.assign(new Error('Enter a valid expiry date.'),{status:400})
- if(['registration','insurance'].includes(input.kind)&&!validDate(input.expiresOn))throw Object.assign(new Error('Registration and insurance require an expiry date.'),{status:400})
- if(input.kind==='service_qualification'&&!expertServiceTypes.includes(input.serviceType))throw Object.assign(new Error('Choose the service this qualification supports.'),{status:400})
+ assert(allowed.includes(input.kind),'Choose a document type.')
+ assert(!input.expiresOn||validDate(input.expiresOn),'Enter a valid expiry date.')
+ assert(!['registration','insurance'].includes(input.kind)||validDate(input.expiresOn),'Registration and insurance require an expiry date.')
+ assert(input.kind!=='service_qualification'||expertServiceTypes.includes(input.serviceType),'Choose the service this qualification supports.')
  return {kind:input.kind,expiresOn:input.expiresOn||null,...(input.kind==='service_qualification'?{serviceType:input.serviceType}:{})}
 }
 export async function processCredentialReminders({now=Date.now(),Expert,User,alert}){

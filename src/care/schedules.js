@@ -1,5 +1,6 @@
 import {DAY,istDate,validDate} from './policy.js'
-const fail=message=>{throw Object.assign(new Error(message),{status:400})}
+import {assert} from '../utils/validation.js'
+const fail=message=>assert(false,message)
 export function normalizeSchedule(input,prior={}){
  const frequency=input.frequency??prior.frequency??'daily'
  let schedule=input.schedule??prior.schedule

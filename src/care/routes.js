@@ -43,7 +43,7 @@ router.post('/expert/apply',async(req,res)=>{
  assert(clean(b.headline)&&clean(b.city)&&Array.isArray(b.languages)&&b.languages.some(x=>clean(x)),'Professional role, city and languages are required.')
  assert(clean(b.registration).length>=3&&Number.isInteger(Number(b.yearsExp))&&Number(b.yearsExp)>=0,'Registration and experience are required.')
  assert(Array.isArray(b.serviceTypes)&&b.serviceTypes.length>0&&b.serviceTypes.length<=expertServiceTypes.length&&b.serviceTypes.every(type=>expertServiceTypes.includes(type)),'Select one or more valid services you are qualified to provide.')
- assert(!await User.exists({email:clean(b.email).toLowerCase()}),'This email already has an account.',409)
+ assert(!await User.exists({email:clean(b.email).toLowerCase()}),'An account with this email already exists. Sign in to continue if you already started an expert application.',409)
  const user=await User.create({name:clean(b.name),email:clean(b.email).toLowerCase(),passwordHash:await User.hashPassword(b.password),role:'expert',status:'pending',emailVerified:false})
  await Expert.create({user:user.id,serviceTypes:[...new Set(b.serviceTypes)],verification:{documentPolicyVersion:3,status:'draft'},headline:clean(b.headline),bio:clean(b.bio),city:clean(b.city),languages:Array.isArray(b.languages)?b.languages.map(clean):['English'],registration:clean(b.registration),yearsExp:Number(b.yearsExp),commissionPct:Number((await Settings.findOne({key:'defaultCommissionPct'}))?.value??20)})
  await availabilityFor(user.id)
