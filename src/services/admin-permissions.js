@@ -38,6 +38,7 @@ const impliedPermissions = Object.freeze({
 })
 
 export function hasAdminPermission(grants, permission) {
+  if(permission==='bookings.customer_lookup') return hasAdminPermission(grants,'bookings.manage') || hasAdminPermission(grants,'users.read')
   return Array.isArray(grants) && (grants.includes(permission) ||
     Object.entries(impliedPermissions).some(([grant, includes]) => grants.includes(grant) && includes.includes(permission)))
 }
@@ -57,6 +58,7 @@ export function permissionForAdminRequest(method, path) {
   if (/^\/admin\/experts\/[^/]+\/(?:verification|documents)(?:\/|$)/.test(route)) return 'experts.review'
   if (/^\/experts\/[^/]+\/(?:verification|documents)(?:\/|$)/.test(route)) return 'experts.review'
 
+  if(careRoute==='/care/customers' && ['GET','HEAD'].includes(verb)) return 'bookings.customer_lookup'
   if (/^\/care\/(?:customers|users)(?:\/|$)/.test(careRoute) || route === '/users' || /^\/users\/[^/]+$/.test(route))
     return verb === 'GET' || verb === 'HEAD' ? 'users.read' : 'users.manage'
   if (/^\/(?:admin\/)?users\/[^/]+\/status$/.test(route)) return 'users.manage'

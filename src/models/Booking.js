@@ -88,6 +88,7 @@ bookingSchema.index(
 
 bookingSchema.index({ expert: 1, dateKey: 1, status: 1 })
 bookingSchema.index({ expert: 1, startAt: 1, status: 1 })
+bookingSchema.index({ mother: 1, status: 1, startAt: 1, endAt: 1 })
 
 export { interests, timeSlots, statuses, activeStatuses }
 export default mongoose.model('Booking', bookingSchema)

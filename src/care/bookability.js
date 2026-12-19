@@ -2,7 +2,7 @@ import { credentialBlock } from './credentials.js'
 
 // Shared by the expert setup panel and customer directory. Approval alone does
 // not promise a free slot: the slot API still checks notice, conflicts and limits.
-export function bookingReadiness(profile, user, services = [], availability, now = Date.now()) {
+export function bookingReadiness(profile, user, services = [], availability, now = Date.now(), calendarReady = false) {
   const approved = profile?.verification?.status === 'approved'
   const credentials = approved && !credentialBlock(profile, now)
   const active = user?.status === 'active'
@@ -18,6 +18,7 @@ export function bookingReadiness(profile, user, services = [], availability, now
     { key: 'service', label: 'At least one active service with a price and duration', done: service, action: 'services' },
     { key: 'schedule', label: 'Weekly availability or a future open day', done: schedule, action: 'calendar' },
     { key: 'modes', label: 'Instant bookings or time requests enabled', done: modes.instant || modes.request, action: 'calendar' },
+    { key: 'google-calendar', label: 'Google Calendar with Meet connected', done: calendarReady, action: 'calendar' },
     { key: 'accepting', label: 'Accepting bookings switched on', done: profile?.accepting === true, action: 'services' },
   ]
   return { approved, status: profile?.verification?.status || 'draft', listed: checks.every(c => c.done), modes, checks }

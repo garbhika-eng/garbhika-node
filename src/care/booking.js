@@ -3,7 +3,9 @@ import { reservedMinutes, slotWriteError } from './booking-slots.js'
 import { requireMotherBookingProfile } from './mother-profile.js'
 import {credentialBlock} from './credentials.js'
 import mongoose from 'mongoose'
-import { googleBusy } from './google.js'
+import { googleBusy, hasMeetCalendar } from './google.js'
+import { transaction } from './transactions.js'
+export { transaction } from './transactions.js'
 import { emitUser } from './realtime.js'
 import Booking from '../models/Booking.js'
 import User from '../models/User.js'
@@ -12,14 +14,12 @@ import { assert } from '../utils/validation.js'
 import { DAY,HOUR,MIN,istDate,activeStates,validDate,cancellationPolicy } from './policy.js'
 import { encrypt } from './security.js'
 import { razor,paymentMock } from './integrations.js'
-// Execute each MongoDB operation separately so local standalone MongoDB works.
-// The optional session argument stays undefined for compatibility with the
-// existing call sites; no MongoDB session or multi-document transaction starts.
-export async function individualWrites(fn) {
-  return fn(undefined)
+// Serialize appointment changes for both participants within the transaction.
+export async function lockParticipants(expertId, motherId, session) {
+  assert((await Expert.updateOne({user:expertId},{$inc:{lockVersion:1}},{session})).matchedCount,'Expert is unavailable.',409)
+  assert((await Mother.updateOne({user:motherId},{$inc:{bookingLockVersion:1}},{session})).matchedCount,'Mother profile unavailable.',409)
+  assert(await User.exists({_id:motherId,status:'active'}).session(session),'Mother account is unavailable.',409)
 }
-// Keep the old export name for existing modules while migrating call sites.
-export const transaction = individualWrites
 export async function motherFor(user) {
   let m=await Mother.findOne({user:user.id})
   if(!m) {
@@ -50,8 +50,9 @@ export async function peekAvailability(id) {const existing=await Availability.fi
 export async function availabilityFor(id) {const defaults=(await Settings.findOne({key:'bookingDefaults'}))?.value||{};return await Availability.findOneAndUpdate({expert:id},{$setOnInsert:{expert:id,...defaults}},{new:true,upsert:true,setDefaultsOnInsert:true})}
 async function availableExpert(expertId, now, session, reschedule = false) {
   const expert = await Expert.findOne({ user: expertId, ...(!reschedule ? { accepting: true } : {}),
-    'verification.status': 'approved' }, null, session ? { session } : {})
+    'verification.status': 'approved' }, null, session ? { session } : {}).select('+googleCipher')
   assert(expert && !credentialBlock(expert, now), 'Expert is unavailable.', 409)
+  assert(hasMeetCalendar(expert), 'Expert must connect Google Calendar before appointments can be booked.', 409)
   assert(await User.exists({ _id: expertId, status: 'active' }).session(session || null), 'Expert account is unavailable.', 409)
   return expert
 }
@@ -80,7 +81,8 @@ function appointment(service, availability, start, now) {
   return { startAt, endAt, dateKey, timeSlot }
 }
 
-export async function checkSlot(service, start, session, { ignoreId, now = Date.now(), reschedule = false } = {}) {
+export function bookingDay(start) { assert(typeof start==='string'||start instanceof Date,'Choose a valid appointment time.');assert(Number.isFinite(+new Date(start)),'Choose a valid appointment time.');return istDate(start) }
+export async function checkSlot(service, start, session, { ignoreId, now = Date.now(), reschedule = false, motherId, busy: checkedBusy } = {}) {
   const expert = await availableExpert(service.expert, now, session, reschedule)
   const a = await Availability.findOne({ expert: service.expert }, null, session ? { session } : {})
   assert(a, 'Expert has not configured availability.', 409)
@@ -95,7 +97,8 @@ export async function checkSlot(service, start, session, { ignoreId, now = Date.
   assert(!await Group.exists({ host: service.expert, status: 'live', startAt: { $lt: new Date(+endAt + buffer) },
     $expr: { $gt: [{ $add: ['$startAt', { $multiply: ['$durationMin', MIN] }] }, new Date(+startAt - buffer)] } })
     .session(session || null), 'This time overlaps a group session.', 409)
-  const busy = await googleBusy(service.expert, dateKey)
+  if (motherId) assert(!await Booking.exists({mother:motherId,...(ignoreId?{_id:{$ne:ignoreId}}:{}),...activeBookings(now),startAt:{$lt:endAt},endAt:{$gt:startAt}}).session(session || null), 'You already have an appointment during this time.', 409)
+  const busy = checkedBusy ?? await googleBusy(service.expert, dateKey)
   assert(!busy.some(block => overlaps(startAt, endAt, block.start, block.end, buffer)),
     'This time conflicts with Google Calendar.', 409)
   return { expert, a, ...slot, reservedMinutes: reservedMinutes(startAt, endAt, a.bufferMin) }
@@ -170,11 +173,13 @@ export async function createBooking(user,input,{welcome=false,createdBy=null}={}
   const a=await availabilityFor(service.expert);assert(input.mode==='instant'?a.allowInstant:a.allowRequests,'This booking mode is disabled.')
   if(input.mode==='request')assert(validDate(input.date)&&input.date>=istDate()&&+new Date(input.date)<=Date.now()+a.windowDays*DAY&&['morning','afternoon','evening'].includes(input.window),'Choose a valid request date and window.')
   if(input.paymentKind==='credit')assert(m.credits>0,'No membership credits are available.')
+  await availableExpert(service.expert, Date.now())
+  const busy = input.mode==='instant' ? await googleBusy(service.expert, bookingDay(input.startAt)) : undefined
   const booking=await transaction(async session=>{
-    // Optimistic per-expert claim: a concurrent booking for the same expert loses and is asked to retry.
-    assert((await Expert.updateOne({_id:expert.id,lockVersion:expert.lockVersion||{$in:[0,null]}},{$inc:{lockVersion:1}},{session})).modifiedCount,'Another booking for this expert was just made. Please try again.',409)
+    await lockParticipants(service.expert,user.id,session)
+    await availableExpert(service.expert,Date.now(),session)
     let slot={dateKey:input.date,timeSlot:'request-'+new mongoose.Types.ObjectId(),startAt:undefined,endAt:undefined}
-    if(input.mode==='instant'){await Booking.updateMany({expert:service.expert,status:'held',holdUntil:{$lte:new Date()}},{$set:{status:'expired','payment.refundFraction':1,'payment.refundState':'pending'}});slot=await checkSlot(service,input.startAt,session)}
+    if(input.mode==='instant'){await Booking.updateMany({expert:service.expert,status:'held',holdUntil:{$lte:new Date()}},{$set:{status:'expired','payment.refundFraction':1,'payment.refundState':'pending'}},{session});slot=await checkSlot(service,input.startAt,session,{motherId:user.id,busy})}
     const instantCredit=input.mode==='instant'&&input.paymentKind==='credit',instantFree=welcome&&input.paymentKind==='welcome'
     const welcomeUsedAt = new Date()
     if(instantFree)assert((await Mother.updateOne({_id:m.id,welcomeUsedAt:null},{$set:{welcomeUsedAt}},{session})).modifiedCount,'Your free welcome call has already been used.',409)
@@ -217,8 +222,7 @@ export async function createBooking(user,input,{welcome=false,createdBy=null}={}
       }], { session })
       return booking
     } catch (error) {
-      if (instantCredit) await Mother.updateOne({ _id: m.id }, { $inc: { credits: 1 } })
-      if (instantFree) await Mother.updateOne({ _id: m.id, welcomeUsedAt }, { $unset: { welcomeUsedAt: 1 } })
+      // Transaction rollback restores any credits or welcome-call claim.
       slotWriteError(error)
     }
   })
@@ -247,9 +251,11 @@ export async function onConfirmed(b, { repeat = false } = {}) {
 }
 export async function confirmRequest(b,startAt) {
   const service=await Service.findById(b.service);assert(service,'Service unavailable.',409)
+  const busy=await googleBusy(service.expert,bookingDay(startAt))
   const updated=await transaction(async session=>{
+    await lockParticipants(service.expert,b.mother,session)
     const current=await Booking.findById(b.id).session(session);assert(['requested','proposed'].includes(current.status)&&+current.request.expiresAt>Date.now(),'Request expired or already resolved.',409)
-    const slot=await checkSlot(service,startAt,session)
+    const slot=await checkSlot(service,startAt,session,{motherId:b.mother,busy})
     const local=slot.startAt;const localHour=new Date(+local+330*MIN).getUTCHours();const windowRange={morning:[8,12],afternoon:[12,16],evening:[16,20]}[current.request.window];assert(current.status==='proposed'||istDate(local)===current.request.date&&localHour>=windowRange[0]&&localHour<windowRange[1],'Accept a time on the requested date or propose alternatives.')
     const credit = current.payment.kind === 'credit'
     if (credit) assert((await Mother.updateOne({user:b.mother,credits:{$gt:0}},{$inc:{credits:-1}},{session})).modifiedCount,'Mother has no remaining credits.',409)
@@ -270,7 +276,7 @@ export async function confirmRequest(b,startAt) {
       assert(claimed, 'Request already resolved. Refresh and retry.', 409)
       return claimed
     } catch (error) {
-      if (credit) await Mother.updateOne({ user: b.mother }, { $inc: { credits: 1 } })
+      // Transaction rollback restores credits.
       slotWriteError(error)
     }
   })

@@ -1,4 +1,5 @@
 import { newMeeting, retireMeeting } from './booking-meet.js'
+import { googleBusy, hasMeetCalendar } from './google.js'
 import { slotWriteError } from './booking-slots.js'
 import {applicationChecklist} from './onboarding.js'
 import {scheduledOn,scheduleLabel} from './schedules.js'
@@ -21,7 +22,7 @@ import { assert,clean,passwordOk,validEmail,safeUser } from '../utils/validation
 import { Mother,Expert,Service,Availability,Note,Task,TaskCheck,Journal,Thread,Message,Group,Review,Subscription,Payout,Notification,AccessLog,Settings,CareTemplate,Document,GroupRegistration } from './models.js'
 import { encrypt,decrypt } from './security.js'
 import { isMother,isAdmin,plans,services,redFlags,DAY,HOUR,MIN,istDate,pregnancy,payoutFor,validDate } from './policy.js'
-import { motherFor,createBooking,slotsFor,availabilityFor,confirmRequest,cancelBooking,refundBooking,transaction,alert,both,checkSlot,onConfirmed } from './booking.js'
+import { motherFor,createBooking,slotsFor,availabilityFor,confirmRequest,cancelBooking,refundBooking,transaction,alert,both,checkSlot,onConfirmed,lockParticipants,bookingDay } from './booking.js'
 import { createSubscription,mockPayment } from './payments.js'
 import { paymentMock,razor } from './integrations.js'
 import { joinToken } from './video.js'
@@ -43,12 +44,27 @@ router.post('/expert/apply',async(req,res)=>{
  assert(clean(b.headline)&&clean(b.city)&&Array.isArray(b.languages)&&b.languages.some(x=>clean(x)),'Professional role, city and languages are required.')
  assert(clean(b.registration).length>=3&&Number.isInteger(Number(b.yearsExp))&&Number(b.yearsExp)>=0,'Registration and experience are required.')
  assert(Array.isArray(b.serviceTypes)&&b.serviceTypes.length>0&&b.serviceTypes.length<=expertServiceTypes.length&&b.serviceTypes.every(type=>expertServiceTypes.includes(type)),'Select one or more valid services you are qualified to provide.')
- assert(!await User.exists({email:clean(b.email).toLowerCase()}),'An account with this email already exists. Sign in to continue if you already started an expert application.',409)
- const user=await User.create({name:clean(b.name),email:clean(b.email).toLowerCase(),passwordHash:await User.hashPassword(b.password),role:'expert',status:'pending',emailVerified:false})
- await Expert.create({user:user.id,serviceTypes:[...new Set(b.serviceTypes)],verification:{documentPolicyVersion:3,status:'draft'},headline:clean(b.headline),bio:clean(b.bio),city:clean(b.city),languages:Array.isArray(b.languages)?b.languages.map(clean):['English'],registration:clean(b.registration),yearsExp:Number(b.yearsExp),commissionPct:Number((await Settings.findOne({key:'defaultCommissionPct'}))?.value??20)})
- await availabilityFor(user.id)
- await alert(user.id,'expert.application','Expert application started','Your expert account is set up. Upload the documents for each selected service and submit your application for review.')
- for(const adminUser of await User.find({role:{$in:['admin','superadmin']},status:'active'}))await alert(adminUser.id,'expert.application','New expert application started',`${user.name} has created an expert account and will submit documents for review.`)
+ const email=clean(b.email).toLowerCase()
+ const existing=await User.findOne({email}).select('+passwordHash')
+ const duplicate='An account with this email already exists. Sign in to continue if you already started an expert application.'
+ if(existing) {
+   assert(existing.role==='expert' && existing.status==='pending' && !await Expert.exists({user:existing.id}) && await existing.verifyPassword(b.password),duplicate,409)
+ }
+ const passwordHash=existing?null:await User.hashPassword(b.password)
+ const defaults=(await Settings.findOne({key:'bookingDefaults'}))?.value||{}
+ const commissionPct=Number((await Settings.findOne({key:'defaultCommissionPct'}))?.value??20)
+ const user=await transaction(async session=>{
+   let account=existing?await User.findOne({_id:existing.id,status:'pending',role:'expert'}).session(session):null
+   if(existing) assert(account&&!await Expert.exists({user:account.id}).session(session),duplicate,409)
+   else [account]=await User.create([{name:clean(b.name),email,passwordHash,role:'expert',status:'pending',emailVerified:false}],{session})
+   await Expert.create([{user:account.id,serviceTypes:[...new Set(b.serviceTypes)],verification:{documentPolicyVersion:3,status:'draft'},headline:clean(b.headline),bio:clean(b.bio),city:clean(b.city),languages:b.languages.map(clean),registration:clean(b.registration),yearsExp:Number(b.yearsExp),commissionPct}],{session})
+   await Availability.updateOne({expert:account.id},{$setOnInsert:{...defaults,expert:account.id}},{upsert:true,session,setDefaultsOnInsert:true})
+   return account
+ })
+ try {
+   await alert(user.id,'expert.application','Expert application started','Your account is set up. Upload the required documents and submit your application.',{},'application-started:'+user.id)
+   for(const adminUser of await User.find({role:{$in:['admin','superadmin']},status:'active'})) await alert(adminUser.id,'expert.application','New expert application started',user.name+' has started an application.',{},'application-started:'+user.id+':'+adminUser.id)
+ } catch(error) { console.warn('Expert application notification deferred:',error.message) }
  const challenge=challengeFor(user)
  try{
   const delivery=await issueOtp(user)
@@ -107,17 +123,19 @@ router.post('/bookings/:id/reschedule',...mother,async(req,res)=>{
  const b=await ownBooking(req);assert(b.status==='confirmed'&&!b.rescheduled&&+b.startAt-Date.now()>=12*HOUR,'One free reschedule is allowed at least 12 hours before start.')
  const service = await Service.findById(b.service)
  assert(service, 'Service unavailable.', 409)
- const slot = await checkSlot(service, req.body.startAt, undefined, { ignoreId: b.id, reschedule: true })
- assert(+slot.startAt !== +b.startAt, 'Choose a different time.')
- let updated
- try {
-   updated = await Booking.findOneAndUpdate({
+ const busy=await googleBusy(service.expert,bookingDay(req.body.startAt))
+ const updated=await transaction(async session=>{
+   await lockParticipants(service.expert,b.mother,session)
+   const slot = await checkSlot(service, req.body.startAt, session, { ignoreId: b.id, reschedule: true, motherId:b.mother,busy })
+   assert(+slot.startAt !== +b.startAt, 'Choose a different time.')
+   try { return await Booking.findOneAndUpdate({
      _id: b.id, status: 'confirmed', expert: b.expert, startAt: b.startAt, rescheduled: { $ne: true },
    }, { ...retireMeeting(b), $set: {
      startAt: slot.startAt, endAt: slot.endAt, preferredDate: slot.startAt, dateKey: slot.dateKey, timeSlot: slot.timeSlot,
      reservedMinutes: slot.reservedMinutes, rescheduled: true, meeting: newMeeting('rescheduled'),
-   } }, { new: true })
- } catch (error) { slotWriteError(error) }
+   } }, { new: true,session })
+   } catch (error) { slotWriteError(error) }
+ })
  assert(updated, 'Booking changed.', 409)
  await onConfirmed(updated)
  res.json({ booking: updated })
@@ -142,10 +160,10 @@ router.post('/bookings/:id/complete-meet', ...expert, async (req, res) => {
 })
 router.get('/bookings/:id/join-token',...auth,requireWritableWorkspace,async(req,res)=>res.json(await joinToken(await ownBooking(req),req.user,{audioOnly:req.query.audioOnly==='true'})))
 router.get('/expert/profile/booking-readiness',...expert,async(req,res)=>{
- const profile=await Expert.findOne({user:req.user.id});assert(profile,'Expert profile not found.',404)
+ const profile=await Expert.findOne({user:req.user.id}).select('+googleCipher');assert(profile,'Expert profile not found.',404)
  const services=await Service.find({expert:req.user.id})
  const availability=await Availability.findOne({expert:req.user.id})
- res.set('Cache-Control','no-store').json(bookingReadiness(profile,req.user,services,availability))
+ res.set('Cache-Control','no-store').json(bookingReadiness(profile,req.user,services,availability,Date.now(),hasMeetCalendar(profile)))
 })
 router.get('/expert/profile',...expert,async(req,res)=>res.set('Cache-Control','no-store').json({profile:await Expert.findOne({user:req.user.id}),services:await Service.find({expert:req.user.id})}))
 router.put('/expert/profile',...expert,async(req,res)=>{
@@ -284,7 +302,14 @@ router.patch('/admin/experts/:id/verification',...admin,async(req,res)=>{
  e.accepting=false
  if(req.user.role==='superadmin'&&b.commissionPct!==undefined){assert([15,20].includes(Number(b.commissionPct)),'Commission must be 15 or 20%.');e.commissionPct=Number(b.commissionPct)}
  if(req.user.role==='superadmin')e.isCoach=b.isCoach===true
- await e.save();const accountUpdate=await User.updateOne({_id:e.user},{$set:{status:b.status==='approved'?'active':'pending',...(b.status==='approved'?{emailVerified:true,verificationMethod:'admin'}:{})}});assert(accountUpdate.matchedCount===1,'Expert account status could not be updated.',409)
+ await transaction(async session=>{
+   const account=await User.findById(e.user).session(session)
+   assert(account&&account.status!=='deleted','Expert account is unavailable.',409)
+   await Expert.updateOne({_id:e.id,updatedAt:e.updatedAt},{$set:{verification:e.toObject().verification,accepting:false,commissionPct:e.commissionPct,isCoach:e.isCoach}},{session}).then(result=>assert(result.matchedCount,'Application changed. Refresh and retry.',409))
+   if(account.status!=='suspended') {
+     await User.updateOne({_id:account.id,status:account.status},{$set:{status:b.status==='approved'?'active':'pending',...(b.status==='approved'?{emailVerified:true,verificationMethod:'admin'}:{})}},{session})
+   }
+ })
  await audit(req,'expert.verification',e.id,before,{status:b.status,reviewAttested:attested,documentCount:e.verification.documents?.length||0},b.reason)
  await alert(e.user,'expert.verification','Expert application updated',b.status==='approved'?'Your application is approved. Complete your profile, services, and availability to start accepting bookings.':clean(b.reason)||'Your application is under review.')
  res.json({profile:e})
@@ -314,17 +339,19 @@ router.post('/admin/bookings/:id/refund',...admin,async(req,res)=>{const b=await
 router.post('/admin/bookings/:id/reassign',...admin,async(req,res)=>{
  const b=await Booking.findById(id(req.params.id));assert(b&&b.status==='confirmed','Only confirmed bookings can be reassigned.');assert(clean(req.body.reason).length>=3,'Provide a reassignment reason.');const old=await Service.findById(b.service),s=await Service.findOne({_id:id(req.body.serviceId),active:true,type:old.type,durationMin:b.durationMin});assert(s,'Choose a replacement with the same service and duration.')
  assert(String(s.expert) !== String(b.expert), 'Choose a different expert.')
- const slot = await checkSlot(s, b.startAt, undefined, { ignoreId: b.id, reschedule: true })
+ const busy=await googleBusy(s.expert,bookingDay(b.startAt))
  const expertName = (await User.findById(s.expert)).name
- let updated
- try {
-   updated = await Booking.findOneAndUpdate({
+ const updated=await transaction(async session=>{
+   await lockParticipants(s.expert,b.mother,session)
+   const slot=await checkSlot(s,b.startAt,session,{ignoreId:b.id,reschedule:true,motherId:b.mother,busy})
+   try { return await Booking.findOneAndUpdate({
      _id: b.id, status: 'confirmed', expert: b.expert, startAt: b.startAt,
    }, { ...retireMeeting(b), $set: {
      expert: s.expert, expertKey: String(s.expert), expertId: String(s.expert), expertName,
      service: s.id, reservedMinutes: slot.reservedMinutes, meeting: newMeeting('reassigned'),
-   } }, { new: true })
- } catch (error) { slotWriteError(error) }
+   } }, { new: true,session })
+   } catch (error) { slotWriteError(error) }
+ })
  assert(updated, 'Booking changed.', 409)
  await onConfirmed(updated)
  await alert(b.expert, 'booking.released', 'Session reassigned', 'This session has moved to another Garbhika expert.')

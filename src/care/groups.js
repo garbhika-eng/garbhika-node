@@ -1,6 +1,7 @@
 import { requireMotherBookingProfile } from './mother-profile.js'
 import { Router } from 'express'
 import { Group,GroupRegistration,Mother } from './models.js'
+import User from '../models/User.js'
 import { requireAuth,requireRole } from '../middleware/auth.js'
 import { assert } from '../utils/validation.js'
 import { transaction,alert } from './booking.js'
@@ -27,6 +28,8 @@ export async function groupPayment(payment) {
 router.post('/groups/:id/register',requireAuth,requireRole('mother'),async(req,res)=>{
  await requireMotherBookingProfile(req.user)
  const reg=await transaction(async session=>{
+  assert((await Mother.updateOne({user:req.user.id},{$inc:{bookingLockVersion:1}},{session})).matchedCount,'Mother profile unavailable.',409)
+  assert(await User.exists({_id:req.user.id,status:'active'}).session(session),'Account is unavailable.',409)
   const g=await Group.findOne({_id:req.params.id,status:'live',startAt:{$gt:new Date()}}).session(session||null);assert(g,'Session not found.',404)
   const exists=await GroupRegistration.findOne({group:g.id,mother:req.user.id}).session(session)
   assert(!exists||['expired','refunded'].includes(exists.status)||exists.status==='held'&&+exists.holdUntil<Date.now(),'Already registered or payment is pending.',409)

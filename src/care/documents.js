@@ -1,7 +1,9 @@
 import { uploadPrivate,downloadUrl } from './storage.js'
 import { Router } from 'express'
 import sharp from 'sharp'
-import { Document,Expert,Message,Thread } from './models.js'
+import User from '../models/User.js'
+import { transaction } from './transactions.js'
+import { Document,Expert,Message,Thread,Job } from './models.js'
 import { requireAuth,requireRole } from '../middleware/auth.js'
 import { assert,clean } from '../utils/validation.js'
 import { encryptBuffer,decryptBuffer } from './security.js'
@@ -63,10 +65,19 @@ async function uploadDocument(req, res, allowPdf) {
   const name = (file.name.replace(/\.[^.]+$/, '').slice(0, 146) || 'attachment') + extension
   const mime = isPdf ? PDF_MIME_TYPE : 'image/jpeg'
   const s3Key = await uploadPrivate(buffer, mime)
-  const document = await Document.create({
-    owner, name, mime, size: buffer.length,
-    ...(s3Key ? { s3Key } : { cipher: encryptBuffer(buffer) })
-  })
+  let document
+  try {
+    document=await transaction(async session=>{
+      const claim=await User.updateOne({_id:owner,status:{$nin:['suspended','deleted']}},{$inc:{documentLockVersion:1}},{session})
+      assert(claim.matchedCount,'Account is unavailable.',403)
+      assert(await Document.countDocuments({owner}).session(session)<50,'Document limit reached. Contact support to upload more.',429)
+      const [created]=await Document.create([{owner,name,mime,size:buffer.length,...(s3Key?{s3Key}:{cipher:encryptBuffer(buffer)})}],{session})
+      return created
+    })
+  } catch(error) {
+    if(s3Key)await Job.updateOne({key:'document-delete:orphan:'+s3Key},{$setOnInsert:{type:'document-delete',payload:{key:s3Key,bucket:process.env.AWS_S3_BUCKET},dueAt:new Date()}},{upsert:true})
+    throw error
+  }
   res.status(201).json({ document: { _id: document.id, name: document.name, mime: document.mime, size: document.size } })
 }
 

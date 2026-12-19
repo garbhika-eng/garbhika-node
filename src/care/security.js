@@ -5,6 +5,7 @@ import { assert } from '../utils/validation.js'
 import { sessionUser } from './mother-profile.js'
 import User from '../models/User.js'
 import { verified } from '../services/verification.js'
+import { portalForRole,portalForRequest,refreshCookieName,readRefreshCookie } from './session-portals.js'
 function key() {
   const k = process.env.HEALTH_DATA_KEY
   if (process.env.NODE_ENV === 'production') assert(/^[a-fA-F0-9]{64}$/.test(k || ''), 'Set HEALTH_DATA_KEY to 64 hex characters.',503)
@@ -32,22 +33,25 @@ const sameSite=()=>{const v=String(process.env.COOKIE_SAMESITE||'lax').toLowerCa
 const cookieOptions=()=>`Path=/api/auth; HttpOnly; SameSite=${sameSite()[0].toUpperCase()+sameSite().slice(1)}; ${process.env.NODE_ENV==='production'||sameSite()==='none'?'Secure; ':''}`
 export async function issueSession(user,res) {
   const account=await sessionUser(user)
+  const portal=portalForRole(user.role)
   const token=randomBytes(40).toString('hex')
-  await Refresh.create({hash:hash(token),user:user.id,version:user.tokenVersion||0,expiresAt:new Date(Date.now()+30*86400000)})
-  res.setHeader('Set-Cookie',`garbhika_refresh=${token}; ${cookieOptions()}Max-Age=2592000`)
+  await Refresh.create({hash:hash(token),user:user.id,version:user.tokenVersion||0,portal,expiresAt:new Date(Date.now()+30*86400000)})
+  res.setHeader('Set-Cookie',`${refreshCookieName(portal)}=${token}; ${cookieOptions()}Max-Age=2592000`)
   return {token:jwt.sign({sub:user.id,purpose:'access',version:user.tokenVersion||0},process.env.JWT_SECRET,{expiresIn:'15m'}),user:account}
 }
 export async function rotateSession(req,res) {
-  const raw=(req.headers.cookie||'').split(';').map(s=>s.trim()).find(s=>s.startsWith('garbhika_refresh='))?.split('=')[1]
-  assert(raw && /^[a-f0-9]{80}$/.test(raw),'Sign in to continue.',401)
-  const old=await Refresh.findOneAndDelete({hash:hash(raw),expiresAt:{$gt:new Date()}})
+  const portal=portalForRequest(req),raw=readRefreshCookie(req,portal)
+  assert(raw,'Sign in to continue.',401)
+  const expected=req.get('x-garbhika-session-user')
+  assert(!expected||/^[a-f0-9]{24}$/i.test(expected),'Session expired. Sign in again.',401)
+  const old=await Refresh.findOneAndDelete({hash:hash(raw),portal,expiresAt:{$gt:new Date()},...(expected?{user:expected}:{})})
   assert(old,'Session expired. Sign in again.',401)
   const user=await User.findById(old.user)
-  assert(user && user.status!=='suspended' && user.status!=='deleted' && (user.tokenVersion||0)===old.version,'Session expired.',401)
+  assert(user && portalForRole(user.role)===portal && user.status!=='suspended' && user.status!=='deleted' && (user.tokenVersion||0)===old.version,'Session expired.',401)
   assert(['admin','superadmin','staff'].includes(user.role)||user.role==='expert'&&user.status==='pending'||verified(user),'Verify your email to continue.',401)
   return issueSession(user,res)
 }
-export function clearCookie(res) {res.setHeader('Set-Cookie',`garbhika_refresh=; ${cookieOptions()}Max-Age=0`)}
+export function clearCookie(res,portal) {res.setHeader('Set-Cookie',`${refreshCookieName(portal)}=; ${cookieOptions()}Max-Age=0`)}
 
 export function encryptBuffer(buffer){const iv=randomBytes(12),c=createCipheriv('aes-256-gcm',key(),iv),data=Buffer.concat([c.update(buffer),c.final()]);return Buffer.concat([iv,c.getAuthTag(),data])}
 export function decryptBuffer(value){const b=Buffer.from(value),c=createDecipheriv('aes-256-gcm',key(),b.subarray(0,12));c.setAuthTag(b.subarray(12,28));return Buffer.concat([c.update(b.subarray(28)),c.final()])}

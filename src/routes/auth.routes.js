@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { Router } from 'express'
 import { issueSession, rotateSession, clearCookie, hash } from '../care/security.js'
 import { Refresh } from '../care/models.js'
+import { portalForRole,portalForRequest,readRefreshCookie } from '../care/session-portals.js'
 import { sessionUser } from '../care/mother-profile.js'
 import User from '../models/User.js'
 import { requireAuth, resolveUser } from '../middleware/auth.js'
@@ -319,17 +320,21 @@ router.get('/me', requireAuth, async (req, res) =>
   res.set('Cache-Control', 'no-store').json({ user: await sessionUser(req.user) }),
 )
 router.post('/logout', async (req, res) => {
-  let userId = (await resolveUser(req).catch(() => null))?.id
+  const origin=req.get('origin'),allowed=(process.env.CLIENT_URL||'http://localhost:5173').split(',').map(s=>s.trim())
+  assert(!origin||allowed.includes(origin),'Origin not allowed.',403)
+  const account=await resolveUser(req).catch(()=>null)
+  const portal=account?portalForRole(account.role):portalForRequest(req)
+  let userId=account?.id
   if (!userId) {
-    const raw = (req.headers.cookie || '').split(';').map((s) => s.trim()).find((s) => s.startsWith('garbhika_refresh='))?.split('=')[1]
-    const session = raw && /^[a-f0-9]{80}$/.test(raw) ? await Refresh.findOne({ hash: hash(raw) }) : null
+    const raw=readRefreshCookie(req,portal)
+    const session=raw?await Refresh.findOne({hash:hash(raw),portal}):null
     userId = session?.user
   }
   if (userId) {
     await User.updateOne({ _id: userId }, { $inc: { tokenVersion: 1 } })
     await Refresh.deleteMany({ user: userId })
   }
-  clearCookie(res)
+  clearCookie(res,portal)
   res.json({ message: 'Signed out on all devices.' })
 })
 router.post('/forgot-password', async (req, res) => {

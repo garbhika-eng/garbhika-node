@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import jwt from 'jsonwebtoken'
 import mongoose from 'mongoose'
-import { MongoMemoryServer } from 'mongodb-memory-server'
+import { MongoMemoryReplSet } from 'mongodb-memory-server'
 import request from 'supertest'
 import { createApp } from '../src/app.js'
 import Booking from '../src/models/Booking.js'
@@ -13,12 +13,12 @@ import { deliver } from '../src/care/jobs.js'
 import { reconcileMeetingJobs } from '../src/care/booking-meet.js'
 import { reservedMinutes } from '../src/care/booking-slots.js'
 
-test('overlapping standalone bookings, Google Meet retries, Garbhika emails, reschedule and cancellation', { timeout: 90000 }, async t => {
+test('overlapping transactional bookings, Google Meet retries, Garbhika emails, reschedule and cancellation', { timeout: 90000 }, async t => {
   process.env.JWT_SECRET = 'garbhika-booking-integration-test-secret'
   process.env.BREVO_API_KEY = 'test-api-key'
   process.env.BREVO_SENDER_EMAIL = 'sessions@garbhika.test'
   process.env.CLIENT_URL = 'https://garbhika.test'
-  const db = await MongoMemoryServer.create({ instance: { args: (process.platform === 'win32' ? [] : ['--nounixsocket']) } })
+  const db = await MongoMemoryReplSet.create({ binary:{version:"7.0.14"}, instanceOpts: [{args: (process.platform==='win32'?[]:['--nounixsocket'])}], replSet:{count:1,storageEngine:'wiredTiger'} })
   t.after(async () => { await mongoose.disconnect(); await db.stop() })
   await mongoose.connect(db.getUri())
   await Promise.all([Booking, User, Availability, Expert, Job, Mother, Notification, Service].map(model => model.init()))

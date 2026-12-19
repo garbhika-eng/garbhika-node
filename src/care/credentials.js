@@ -56,7 +56,7 @@ export async function processCredentialReminders({now=Date.now(),Expert,User,ale
    const expiry=documentExpiry(d);if(d.status!=='verified'||expiry===null)continue
    const days=Math.ceil((expiry-now)/DAY);if(days>30)continue
    // A verified replacement supersedes the old credential; do not remind on old versions.
-   if(docs.some(other=>String(other.documentId)!==String(d.documentId)&&other.kind===d.kind&&other.status==='verified'&&(documentExpiry(other)===null||documentExpiry(other)>expiry)))continue
+   if(docs.some(other=>String(other.documentId)!==String(d.documentId)&&other.kind===d.kind&&(other.serviceType||null)===(d.serviceType||null)&&other.status==='verified'&&(documentExpiry(other)===null||documentExpiry(other)>expiry)))continue
    const threshold=days<=0?'expired':days<=7?'7':'30',key=`credential-document:${e.id}:${d.documentId}:${expiry}:${threshold}`
    const title=days<=0?'Credential expired':'Credential renewal reminder',body=`${d.kind||d.name}: ${days<=0?'renew and submit for verification.':'expires on '+(d.expiresOn||istDate(expiry))+'.'}`
    await alert(e.user,'credential.'+(days<=0?'expired':'expiring'),title,body,{documentId:d.documentId,expertId:e.id,kind:d.kind},key)

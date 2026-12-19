@@ -44,7 +44,9 @@ async function start() {
   await loadHealthKey()
   if (process.env.NODE_ENV === 'production' && !/^[a-fA-F0-9]{64}$/.test(process.env.HEALTH_DATA_KEY || ''))
     throw new Error('Production health-data encryption key is unavailable or invalid.')
-  await connectDatabase()
+  const connection=await connectDatabase()
+  const hello=await connection.db.admin().command({hello:1})
+  if(!hello.setName && hello.msg!=='isdbgrid') throw new Error('Garbhika requires a transaction-capable MongoDB replica set or Atlas cluster.')
   const duplicateAdminUsernames = await User.aggregate([
     { $match: { adminUsername: { $type: 'string' } } },
     { $group: { _id: '$adminUsername', count: { $sum: 1 } } },

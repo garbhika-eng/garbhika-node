@@ -11,7 +11,7 @@ export const Mother = model('MotherProfile', {
   user: { ...oid('User', true), unique: true }, stage: { type: String, enum: ['ttc','pregnant','postpartum'], default: 'ttc' },
   dueDate: Date, lmpDate: Date, babyDob: Date, firstPregnancy: Boolean, coach: oid('User'), language: { type: String, default: 'English' },
   interests: [String], medicalCipher: { type: String, select: false }, plan: { type: String, default: 'sanctuary' },
-  credits: { type: Number, default: 0, min: 0 }, goodwillInr: { type: Number, default: 0 }, renewsAt: Date,
+  bookingLockVersion: { type: Number, default: 0 }, credits: { type: Number, default: 0, min: 0 }, goodwillInr: { type: Number, default: 0 }, renewsAt: Date,
   consents: { terms: Boolean, privacy: Boolean, shareMedical: { type: Boolean, default: false }, whatsapp: { type: Boolean, default: false } },
   consentHistory: [mixed], channels: { email: { type: Boolean, default: true }, inapp: { type: Boolean, default: true }, whatsapp: Boolean, push: Boolean },
   notificationPhone:String,
@@ -42,7 +42,7 @@ export const AccessLog = model('AccessLog', { actor:oid('User',true),mother:oid(
 export const Settings = model('CareSettings', { key:{type:String,unique:true},value:mixed })
 export const CareTemplate = model('CareTemplate', { title:String,category:String,frequency:String,schedule:{mode:String,count:Number,weekdays:[Number]} })
 export const Job = model('CareJob', { key:{type:String,unique:true},type:String,payload:mixed,dueAt:Date,lockedUntil:Date,attempts:{type:Number,default:0},doneAt:Date,lastError:String })
-export const Refresh = model('RefreshSession', { hash:{type:String,unique:true},user:oid('User',true),version:Number,expiresAt:Date }, [[{expiresAt:1},{expireAfterSeconds:0}]])
+export const Refresh = model('RefreshSession', { hash:{type:String,unique:true},user:oid('User',true),version:Number,portal:{type:String,enum:['mother','expert','admin']},expiresAt:Date }, [[{expiresAt:1},{expireAfterSeconds:0}]])
 export const WebhookEvent = model('WebhookEvent', { key:{type:String,unique:true},processedAt:Date })
 export const Document = model('PrivateDocument', { owner:oid('User',true),name:String,mime:String,s3Key:{type:String,select:false},cipher:{type:Buffer,select:false},size:Number })
 

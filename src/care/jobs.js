@@ -1,14 +1,16 @@
+import { deletePrivate } from './storage.js'
 import { reconcileMeetingJobs, removeMeeting, syncMeeting } from './booking-meet.js'
 import {processCredentialReminders} from './credentials.js'
 import { loadCarePolicy } from './configuration.js'
 import Booking from '../models/Booking.js'
 import { sendOtherChannels } from './channels.js'
 import User from '../models/User.js'
-import { PushSubscription,Job,Notification,Message,Expert,Note,Mother,Subscription,Payout,Settings,Journal,Task,TaskCheck,Thread,Document,AccessLog,Refresh,Review,Group,GroupRegistration } from './models.js'
+import { PushSubscription,Job,Notification,Message,Expert,Note,Mother,Subscription,Payout,Settings,Journal,Task,TaskCheck,Thread,Document,AccessLog,Refresh,Review,Group,GroupRegistration,LiveNote,CommunityPost } from './models.js'
 import { alert,both,refundBooking,transaction } from './booking.js'
 import { sendMail,clientUrl } from '../services/email.js'
 import { DAY,HOUR,MIN,payoutFor } from './policy.js'
 export async function deliver(job) {
+ if (job.type === 'document-delete') return deletePrivate(job.payload.key,job.payload.bucket)
  if (job.type === 'meet') return syncMeeting(job.payload, alert)
  if (job.type === 'meet-delete') return removeMeeting(job.payload)
  if(job.type==='room'){const b=await Booking.findById(job.payload.bookingId);if(b?.status==='confirmed')await (await import('./integrations.js')).roomFor(b)}
@@ -59,7 +61,7 @@ export async function tickJobs() {
  const coach=await Expert.findOne({isCoach:true,'verification.status':'approved',accepting:true})
  if(coach)for(const m of await Mother.find({coach:null}).limit(100)){m.coach=coach.user;await m.save();await Thread.updateOne({mother:m.user,expert:coach.user},{$max:{closesAt:new Date(Date.now()+365*DAY)}},{upsert:true})}
  for(let i=0;i<25;i++){
-  const job=await Job.findOneAndUpdate({doneAt:null,dueAt:{$lte:now},$or:[{lockedUntil:null},{lockedUntil:{$lt:now}}],$and:[{$or:[{attempts:{$lt:10}},{type:{$in:['meet','meet-delete']}}]}]},{$set:{lockedUntil:new Date(Date.now()+MIN)},$inc:{attempts:1}},{new:true,sort:{dueAt:1}})
+  const job=await Job.findOneAndUpdate({doneAt:null,dueAt:{$lte:now},$or:[{lockedUntil:null},{lockedUntil:{$lt:now}}],$and:[{$or:[{attempts:{$lt:10}},{type:{$in:['meet','meet-delete','document-delete']}}]}]},{$set:{lockedUntil:new Date(Date.now()+MIN)},$inc:{attempts:1}},{new:true,sort:{dueAt:1}})
   if(!job)break
   try{await deliver(job);await Job.updateOne({_id:job.id},{$set:{doneAt:new Date()},$unset:{lastError:1}})}catch(e){await Job.updateOne({_id:job.id},{$set:{lastError:e.message,lockedUntil:null,dueAt:new Date(Date.now()+Math.min(3600,30*2**job.attempts)*1000)}})}
  }
@@ -98,7 +100,20 @@ export async function tickJobs() {
   const upcoming=await Booking.exists({mother:m.user,status:{$in:['confirmed','in_progress','held','requested','proposed']}})
   if(upcoming)continue // Resolve bookings/refunds before erasure.
   await transaction(async session=>{
-    const threadIds=await Thread.find({mother:m.user}).distinct('_id')
+    const claim=await Mother.updateOne({_id:m.id,deletionAt:{$lte:now}},{$inc:{bookingLockVersion:1}},{session})
+    if(!claim.matchedCount)return
+    if(await Booking.exists({mother:m.user,status:{$in:['confirmed','in_progress','held','requested','proposed']}}).session(session))return
+    const documents=await Document.find({owner:m.user}).select('+s3Key').session(session)
+    for(const document of documents)if(document.s3Key) {
+      if(!process.env.AWS_S3_BUCKET)throw new Error('Cannot erase private files: storage bucket is not configured.')
+      await Job.updateOne({key:'document-delete:'+document.id},{$setOnInsert:{type:'document-delete',payload:{key:document.s3Key,bucket:process.env.AWS_S3_BUCKET},dueAt:new Date()}},{upsert:true,session})
+    }
+    const threadIds=await Thread.find({mother:m.user}).distinct('_id').session(session)
+    const bookingIds=await Booking.find({mother:m.user}).distinct('_id').session(session)
+    await LiveNote.deleteMany({booking:{$in:bookingIds}}).session(session)
+    await CommunityPost.deleteMany({author:m.user}).session(session)
+    await CommunityPost.updateMany({'reports.user':m.user},{$pull:{reports:{user:m.user}}},{session})
+    await Group.updateMany({'registrations.mother':m.user},{$pull:{registrations:{mother:m.user}}},{session})
     await Message.deleteMany({$or:[{thread:{$in:threadIds}},{sender:m.user}]}).session(session)
     await Note.deleteMany({mother:m.user}).session(session)
     await Review.updateMany({mother:m.user},{$set:{text:''},$unset:{reportReason:1}}).session(session)
@@ -107,8 +122,8 @@ export async function tickJobs() {
     await AccessLog.deleteMany({mother:m.user}).session(session)
     await Booking.updateMany({mother:m.user},{$unset:{intakeCipher:1,'request.noteCipher':1},$set:{name:'Deleted account',email:`deleted-${m.user}@invalid.local`,notes:''}}).session(session)
     for(const model of [Journal,Task,TaskCheck,Thread,Document,Refresh])await model.deleteMany(model===Refresh?{user:m.user}:model===Document?{owner:m.user}:{mother:m.user}).session(session)
-    // Retain financial and clinical records separately; pseudonymize the user identifier fields.
-    await User.updateOne({_id:m.user},{$set:{name:'Deleted account',email:`deleted-${m.user}@invalid.local`,status:'deleted',profile:{},passwordHash:await User.hashPassword('deleted-'+Date.now())},$inc:{tokenVersion:1}},{session})
+    // Retain booking records for operational/legal retention; erase personal fields.
+    await User.updateOne({_id:m.user},{$set:{name:'Deleted account',email:`deleted-${m.user}@invalid.local`,status:'deleted',profile:{},passwordHash:await User.hashPassword('deleted-'+Date.now()),marketingOptIn:false},$unset:{notificationPhone:1,googleSubject:1,otpHash:1,otpExpires:1,resetTokenHash:1,resetTokenExpires:1},$inc:{tokenVersion:1}},{session})
     await Mother.deleteOne({_id:m.id},{session})
   })
  }

@@ -1,17 +1,16 @@
 # Garbhika local database setup
-
-The booking backend writes each MongoDB operation individually. A local standalone MongoDB server can be used; a replica set is not required for the booking flow.
-
-Set the backend `.env` connection string to your local database and restart the API:
+ 
+The booking and account lifecycle now require MongoDB transactions. Use MongoDB Atlas or a local replica set (a standalone server is not supported). Configure a connection string such as:
 
 ```env
-MONGODB_URI=mongodb://127.0.0.1:27017/garbhika
+MONGODB_URI=mongodb://127.0.0.1:27017/garbhika?replicaSet=rs0
 ```
 
-You can also use a MongoDB Atlas connection string as `MONGODB_URI`.
+For a new local instance, start MongoDB with `--replSet rs0` and initialize the replica set with `rs.initiate()`. Do not run initialization on an existing production cluster. Atlas requires no replica-set initialization. The API checks transaction capability at startup. Back up the database before deployment.
 
-Because these writes are independent, a later operation can fail after an earlier one has succeeded. The API includes conditional updates and cleanup for booking and payment flows, but this does not provide the all-or-nothing rollback guarantees of a MongoDB transaction. Review the affected booking or payment record if an external payment provider or the database becomes unavailable mid-request.
+For S3 documents, the existing private bucket must grant the application `s3:ListBucketVersions` on the bucket and `s3:DeleteObject` / `s3:DeleteObjectVersion` on the private prefix. Account deletion queues a retryable object-erasure job; versioned data is removed for the exact object key. Configure IAM and lifecycle/retention in staging and verify the job finishes. If AWS Object Lock prevents deletion, a job will retry and needs operator review.
 
+Refresh cookies are now separated by mother, expert and admin portal. Existing browser sessions must sign in again after both repositories are deployed.
 
 ## Temporary booking payment bypass and Brevo email
 

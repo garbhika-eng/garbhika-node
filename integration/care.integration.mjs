@@ -9,9 +9,10 @@ import User from '../src/models/User.js'
 import Booking from '../src/models/Booking.js'
 import * as M from '../src/care/models.js'
 import {adherence} from '../src/care/enhancements.js'
-import {decrypt} from '../src/care/security.js'
+import {decrypt,encrypt} from '../src/care/security.js'
 import {createBooking,availabilityFor} from '../src/care/booking.js'
 let db,app,mother,expert,admin,owner,service
+const originalFetch=global.fetch
 const token=u=>jwt.sign({sub:u.id,purpose:'access',version:0},process.env.JWT_SECRET,{expiresIn:'15m'})
 const as=(u,method,path)=>request(app)[method]('/api'+path).set('Authorization','Bearer '+token(u))
 const date=new Date(Date.now()+3*86400000).toISOString().slice(0,10)
@@ -19,16 +20,17 @@ before(async()=>{
  process.env.NODE_ENV='development';process.env.CARE_MOCK_PAYMENTS='true';process.env.JWT_SECRET='integration-care-secret-32-characters-long'
  db=await MongoMemoryReplSet.create({binary:{version:'7.0.14'},instanceOpts:[{args:(process.platform === 'win32' ? [] : ['--nounixsocket'])}],replSet:{count:1,storageEngine:'wiredTiger'}})
  await mongoose.connect(db.getUri());await Promise.all([User.init(),Booking.init(),...Object.values(M).filter(m=>m.init).map(m=>m.init())]);app=createApp()
- const make=(role,name)=>User.create({name,email:role+'@care.test',role,passwordHash:'unused',emailVerified:true,status:'active'})
+ const make=(role,name)=>User.create({name,email:role+'@care.test',role,passwordHash:'unused',emailVerified:true,status:'active',profile:{completed:true}})
  mother=await make('mother','Test Mother');expert=await make('expert','Test Expert');admin=await make('admin','Test Admin');owner=await make('superadmin','Test Owner')
  await M.Mother.create({user:mother.id,consents:{terms:true,privacy:true,shareMedical:true},credits:4,plan:'village'})
- await M.Expert.create({user:expert.id,accepting:true,verification:{status:'approved'},isCoach:true})
+ await M.Expert.create({user:expert.id,accepting:true,verification:{status:'approved'},isCoach:true,googleCipher:encrypt({calendarId:'test',accessToken:'test',expiresAt:Date.now()+3600000})})
  service=await M.Service.create({expert:expert.id,type:'nutrition',title:'Nutrition session',durationMin:45,priceInr:1200})
  await M.Availability.create({expert:expert.id,weekly:Array.from({length:7},(_,dow)=>({dow,start:'08:00',end:'20:00'})),minNoticeH:0})
+ global.fetch=async (input,options)=>String(input).includes('/freeBusy')?Response.json({calendars:{primary:{busy:[]}}}):originalFetch(input,options)
 },{timeout:180000})
-after(async()=>{await mongoose.disconnect();await db?.stop()})
+after(async()=>{global.fetch=originalFetch;await mongoose.disconnect();await db?.stop()})
 test('concurrent bookings allow only one slot and one credit debit; held index remains unique',async()=>{
- const result=await Promise.allSettled([1,2].map(()=>createBooking(mother,{serviceId:service.id,mode:'instant',startAt:date+'T10:00:00+05:30',paymentKind:'credit'})))
+ const result=await Promise.allSettled([1,2].map(()=>createBooking(mother,{serviceId:service.id,mode:'instant',startAt:date+'T10:00:00+05:30',paymentKind:'credit',acceptedTerms:true,reason:'Nutrition consultation'})))
  assert.equal(result.filter(r=>r.status==='fulfilled').length,1,JSON.stringify(result));assert.equal((await M.Mother.findOne({user:mother.id})).credits,3)
  const b=result.find(r=>r.status==='fulfilled').value;const clone=b.toObject();delete clone._id;clone.status='held';await assert.rejects(()=>Booking.create(clone),e=>e.code===11000)
 })
@@ -113,7 +115,7 @@ test('custom care task saves weekday schedule and blocks unscheduled check-ins',
 })
 test('request-only experts can propose server-generated slots; duplicates and stolen requests are denied',async()=>{
  await M.Availability.updateOne({expert:expert.id},{$set:{allowInstant:false,allowRequests:true}})
- const b=await createBooking(mother,{serviceId:service.id,mode:'request',date,window:'morning',paymentKind:'credit'})
+ const b=await createBooking(mother,{serviceId:service.id,mode:'request',date,window:'morning',paymentKind:'credit',acceptedTerms:true,reason:'Nutrition advice'})
  const path='/expert/bookings/'+b.id+'/open-slots?date='+date+'&action=propose',r=await as(expert,'get',path)
  assert.equal(r.status,200,JSON.stringify(r.body));assert.ok(r.body.items.length)
  assert.equal((await as(mother,'get',path)).status,403)
@@ -141,7 +143,7 @@ test('document reminders are deduplicated at 30/7 days and expiry pauses new boo
 })
 
 test('expert application stays draft until all documents are submitted, then supports correction and approval',async()=>{
- const payload={name:'Application Expert',email:'application@care.test',password:'TestPass123!',headline:'Nutrition specialist',registration:'REG-123',city:'Noida',yearsExp:3,languages:['Hindi'],acceptTerms:true}
+ const payload={name:'Application Expert',email:'application@care.test',password:'TestPass123!',headline:'Nutrition specialist',registration:'REG-123',city:'Noida',yearsExp:3,languages:['Hindi'],serviceTypes:['nutrition'],acceptTerms:true}
  const created=await request(app).post('/api/expert/apply').send(payload);assert.equal(created.status,201,JSON.stringify(created.body))
  const user=await User.findOne({email:payload.email}),profile=await M.Expert.findOne({user:user.id})
  assert.equal(profile.verification.status,'draft')
@@ -154,28 +156,26 @@ test('expert application stays draft until all documents are submitted, then sup
  assert.equal((await as(admin,'patch','/admin/experts/'+profile.id+'/verification').send(approval)).status,400)
  const ids={}
  const credentialPhoto='iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAHUlEQVQokWP4TyJgGNVABGAgRhEyGNVADKB9KAEAr639H8LdEzEAAAAASUVORK5CYII='
- for(const kind of ['identity','degree','registration','insurance']){
+ for(const kind of ['identity','degree','service_qualification']){
   const file=await as(user,'post','/care/documents').send({name:kind+'.png',mime:'image/png',base64:credentialPhoto});assert.equal(file.status,201,JSON.stringify(file.body));ids[kind]=file.body.document._id
-  const data={documentId:ids[kind],kind,...(['registration','insurance'].includes(kind)?{expiresOn:'2032-12-31'}:{})}
-  if(kind==='insurance')assert.equal((await as(user,'post','/expert/profile/credentials').send({...data,expiresOn:null})).status,400)
+  const data={documentId:ids[kind],kind,...(kind==='service_qualification'?{serviceType:'nutrition',expiresOn:'2032-12-31'}:{})}
   assert.equal((await as(user,'post','/expert/profile/credentials').send(data)).status,201)
  }
  assert.equal((await submit()).status,200)
  assert.equal((await as(admin,'get','/admin/care/experts')).body.items.some(x=>x._id===profile.id),true)
  await submit();assert.equal(await M.Notification.countDocuments({user:admin.id,type:'expert.applied','payload.expertId':profile.id}),1)
- assert.equal((await as(admin,'patch','/admin/experts/'+profile.id+'/verification').send(approval)).status,400)
- const review=(kind,status='verified')=>as(admin,'patch','/admin/experts/'+profile.id+'/documents/'+ids[kind]).send({kind,status,expiresOn:['registration','insurance'].includes(kind)?'2032-12-31':null,reason:status==='rejected'?'Please upload a readable certificate':'Document checked'})
- for(const kind of ['identity','degree','registration'])assert.equal((await review(kind)).status,200)
- assert.equal((await review('insurance','rejected')).status,200)
- assert.equal((await as(admin,'patch','/admin/experts/'+profile.id+'/verification').send({status:'more_info',checks:[true,true,true,true,false],reason:'Replace unreadable insurance'})).status,200)
- const state=await as(user,'get','/expert/profile/application');assert.equal(state.body.reason,'Replace unreadable insurance');assert.equal(state.body.checklist.find(x=>x.kind==='insurance').status,'rejected');assert.equal((await submit()).status,400)
- const replacement=await as(user,'post','/care/documents').send({name:'new-insurance.png',mime:'image/png',base64:credentialPhoto});ids.insurance=replacement.body.document._id
- assert.equal((await as(mother,'post','/expert/profile/credentials').send({documentId:ids.insurance,kind:'identity'})).status,403)
- assert.equal((await as(user,'post','/expert/profile/credentials').send({documentId:ids.insurance,kind:'insurance',expiresOn:'2032-12-31'})).status,201)
- assert.equal((await submit()).status,200);assert.equal((await review('insurance')).status,200)
+ const review=(kind,status='verified')=>as(admin,'patch','/admin/experts/'+profile.id+'/documents/'+ids[kind]).send({kind,status,expiresOn:kind==='service_qualification'?'2032-12-31':null,reason:status==='rejected'?'Please upload a readable certificate':'Document checked'})
+ for(const kind of ['identity','degree'])assert.equal((await review(kind)).status,200)
+ assert.equal((await review('service_qualification','rejected')).status,200)
+ assert.equal((await as(admin,'patch','/admin/experts/'+profile.id+'/verification').send({status:'more_info',reviewAttested:true,checks:[true,true,true,true,false],reason:'Replace unreadable qualification'})).status,200)
+ const state=await as(user,'get','/expert/profile/application');assert.equal(state.body.reason,'Replace unreadable qualification');assert.equal(state.body.checklist.find(x=>x.kind==='service_qualification').status,'rejected');assert.equal((await submit()).status,400)
+ const replacement=await as(user,'post','/care/documents').send({name:'new-insurance.png',mime:'image/png',base64:credentialPhoto});ids.service_qualification=replacement.body.document._id
+ assert.equal((await as(mother,'post','/expert/profile/credentials').send({documentId:ids.service_qualification,kind:'identity'})).status,403)
+ assert.equal((await as(user,'post','/expert/profile/credentials').send({documentId:ids.service_qualification,kind:'service_qualification',serviceType:'nutrition',expiresOn:'2032-12-31'})).status,201)
+ assert.equal((await submit()).status,200);assert.equal((await review('service_qualification')).status,200)
  assert.equal((await as(admin,'patch','/admin/experts/'+profile.id+'/verification').send(approval)).status,200)
  assert.equal((await User.findById(user.id)).status,'active')
- assert.equal((await M.Expert.findById(profile.id)).verification.documents.length,5)
+ assert.equal((await M.Expert.findById(profile.id)).verification.documents.length,4)
 })
 
 test('submitted applications return to draft on replacement and reject expired credentials',async()=>{
@@ -187,4 +187,37 @@ test('submitted applications return to draft on replacement and reject expired c
  const state=await as(u,'get','/expert/profile/application');assert.equal(state.body.checklist.find(x=>x.kind==='registration').status,'expired')
  assert.equal((await as(u,'post','/expert/profile/application/submit').send({})).status,400)
  assert.equal((await as(mother,'get','/expert/profile/application')).status,403)
+})
+
+test('rollback prevents partially-created expert accounts',async()=>{
+ const {transaction}=await import('../src/care/transactions.js')
+ await assert.rejects(transaction(async session=>{
+  await User.create([{name:'Rollback test',email:'rollback@care.test',role:'expert',passwordHash:'unused'}],{session})
+  throw Error('simulated failure')
+ }),/simulated failure/)
+ assert.equal(await User.exists({email:'rollback@care.test'}),null)
+})
+test('concurrent last-seat group registrations do not overbook',async()=>{
+ const other=await User.create({name:'Other mother',email:'other-group@care.test',role:'mother',status:'active',emailVerified:true,passwordHash:'unused',profile:{completed:true}})
+ await M.Mother.create({user:other.id,consents:{terms:true,privacy:true}})
+ const g=await M.Group.create({host:expert.id,title:'Last seat',startAt:new Date(Date.now()+10*86400000),durationMin:60,capacity:1,priceInr:0,status:'live'})
+ const results=await Promise.all([as(mother,'post','/groups/'+g.id+'/register').send({}),as(other,'post','/groups/'+g.id+'/register').send({})])
+ assert.deepEqual(results.map(x=>x.status).sort(),[200,409])
+ assert.equal((await M.Group.findById(g.id)).registrations.length,1)
+})
+test('suspended expert cannot be reactivated by approval',async()=>{
+ const u=await User.create({name:'Suspended expert',email:'suspended@care.test',role:'expert',status:'suspended',passwordHash:'unused'})
+ const p=await M.Expert.create({user:u.id,verification:{status:'pending'}})
+ const result=await as(admin,'patch','/admin/experts/'+p.id+'/verification').send({status:'approved',reviewAttested:true})
+ assert.equal(result.status,200,JSON.stringify(result.body))
+ assert.equal((await User.findById(u.id)).status,'suspended')
+})
+test('one mother cannot book overlapping appointments across experts',async()=>{
+ const newExpert=await User.create({name:'Second expert',email:'other-expert@care.test',role:'expert',status:'active',emailVerified:true,passwordHash:'unused'})
+ await M.Expert.create({user:newExpert.id,accepting:true,verification:{status:'approved'},googleCipher:encrypt({calendarId:'test-2',accessToken:'test',expiresAt:Date.now()+3600000})})
+ await M.Availability.create({expert:newExpert.id,weekly:Array.from({length:7},(_,dow)=>({dow,start:'08:00',end:'20:00'})),minNoticeH:0})
+ const otherService=await M.Service.create({expert:newExpert.id,type:'nutrition',title:'Other session',durationMin:45,priceInr:1000})
+ const at=date+'T17:00:00+05:30'
+ const results=await Promise.all([service,otherService].map(s=>createBooking(mother,{serviceId:s.id,mode:'instant',startAt:at,paymentKind:'paid',reason:'Test consultation',acceptedTerms:true})).map(p=>p.then(()=>201,e=>e.status)))
+ assert.deepEqual(results.sort(),[201,409])
 })

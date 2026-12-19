@@ -32,6 +32,7 @@ const userSchema = new mongoose.Schema(
       default: null,
     },
     googleSubject: { type: String, select: false },
+    documentLockVersion: { type: Number, default: 0 },
     tokenVersion: { type: Number, default: 0 },
     termsAcceptedAt: Date,
     termsVersion: String,

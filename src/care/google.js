@@ -7,9 +7,14 @@ import { Expert, Job } from './models.js'
 import { requireAuth, requireRole, requireExpertWorkspaceRead } from '../middleware/auth.js'
 import { encrypt, decrypt } from './security.js'
 import { assert } from '../utils/validation.js'
+import { transaction } from './transactions.js'
+export function hasMeetCalendar(profile) {
+ try { return Boolean(profile?.googleCipher && decrypt(profile.googleCipher)?.calendarId) } catch { return false }
+}
 
 const router = Router()
 const cache = new Map()
+const refreshingCalendars = new Map()
 const calendarScope = 'https://www.googleapis.com/auth/calendar.readonly'
 const eventScope = 'https://www.googleapis.com/auth/calendar.events.owned'
 
@@ -47,20 +52,22 @@ async function expertCalendar(expertId) {
 async function accessToken(connection) {
   const { credentials, cipher, expertId } = connection
   if (credentials.expiresAt >= Date.now() + 60000) return credentials.accessToken
-  const data = await token({ grant_type: 'refresh_token', refresh_token: credentials.refreshToken })
-  // A concurrent reconnect must win over a refresh of the previous connection.
-  await Expert.updateOne({ _id: expertId, googleCipher: cipher }, { $set: { googleCipher: encrypt({
-    ...credentials,
-    accessToken: data.access_token,
-    expiresAt: Date.now() + data.expires_in * 1000,
-  }) } })
-  return data.access_token
+  const key=String(expertId)+':'+cipher
+  if(!refreshingCalendars.has(key)){
+    const refresh=(async()=>{
+      const data=await token({grant_type:'refresh_token',refresh_token:credentials.refreshToken})
+      await Expert.updateOne({_id:expertId,googleCipher:cipher},{$set:{googleCipher:encrypt({...credentials,accessToken:data.access_token,expiresAt:Date.now()+data.expires_in*1000})}})
+      return data.access_token
+    })().finally(()=>refreshingCalendars.delete(key))
+    refreshingCalendars.set(key,refresh)
+  }
+  return refreshingCalendars.get(key)
 }
 
 function protectedCalendar(expert) {
   return Booking.exists({
     $or: [
-      { expert, 'meeting.revision': { $exists: true }, status: { $in: ['confirmed', 'in_progress'] }, endAt: { $gt: new Date() } },
+      { expert, 'meeting.revision': { $exists: true }, status: { $in: ['confirmed', 'in_progress','held'] }, endAt: { $gt: new Date() } },
       { retiredMeetings: { $elemMatch: { expert } } },
     ],
   })
@@ -102,16 +109,16 @@ router.get('/expert/google/callback', async (req, res) => {
   const calendar = await google('/calendars/primary', data.access_token)
   assert(calendar.ok && calendar.data.id && calendar.data.conferenceProperties?.allowedConferenceSolutionTypes?.includes('hangoutsMeet'),
     'Connect a primary Google Calendar that supports Google Meet.', 409)
-  const previous = await expertCalendar(user.id)
-  if (previous?.credentials.calendarId && previous.credentials.calendarId !== calendar.data.id) {
-    assert(!await protectedCalendar(user.id), 'Reconnect the same calendar while scheduled Garbhika sessions use it.', 409)
-  }
-  await Expert.updateOne({ user: user.id }, { $set: { googleCipher: encrypt({
-    calendarId: calendar.data.id,
-    refreshToken: data.refresh_token,
-    accessToken: data.access_token,
-    expiresAt: Date.now() + data.expires_in * 1000,
-  }) } })
+  await transaction(async session => {
+    await Expert.updateOne({user:user.id},{$inc:{lockVersion:1}},{session})
+    const previous=await Expert.findOne({user:user.id}).select('+googleCipher').session(session)
+    if(previous?.googleCipher && decrypt(previous.googleCipher)?.calendarId !== calendar.data.id)
+      assert(!await protectedCalendar(user.id).session(session),'Reconnect the same calendar while scheduled Garbhika sessions use it.',409)
+    await Expert.updateOne({ user: user.id }, { $set: { googleCipher: encrypt({
+      calendarId: calendar.data.id, refreshToken: data.refresh_token, accessToken: data.access_token,
+      expiresAt: Date.now() + data.expires_in * 1000,
+    }) } },{session})
+  })
   cache.clear()
   const revisions = await Booking.distinct('meeting.revision', {
     expert: user.id, status: 'confirmed', endAt: { $gt: new Date() }, 'meeting.noticePending': true,
@@ -122,9 +129,11 @@ router.get('/expert/google/callback', async (req, res) => {
 })
 
 router.post('/expert/google/disconnect', requireAuth, requireRole('expert'), async (req, res) => {
-  const previous = await expertCalendar(req.user.id)
-  if (previous?.credentials.calendarId) assert(!await protectedCalendar(req.user.id), 'This calendar is still linked to scheduled Garbhika sessions.', 409)
-  await Expert.updateOne({ user: req.user.id }, { $unset: { googleCipher: 1 } })
+  await transaction(async session => {
+    await Expert.updateOne({user:req.user.id},{$inc:{lockVersion:1}},{session})
+    assert(!await protectedCalendar(req.user.id).session(session), 'This calendar is still linked to scheduled Garbhika sessions.', 409)
+    await Expert.updateOne({ user: req.user.id }, { $unset: { googleCipher: 1 } }, {session})
+  })
   cache.clear()
   res.json({ ok: true })
 })
@@ -134,6 +143,7 @@ export async function googleBusy(expertId, date) {
   const previous = cache.get(cacheKey)
   if (previous && previous.expiresAt > Date.now()) return previous.items
   const connection = await expertCalendar(expertId)
+  assert(connection?.credentials.calendarId, 'Expert must connect Google Calendar before appointments can be booked.', 409)
   let items = []
   if (connection) {
     const from = new Date(date + 'T00:00:00+05:30')

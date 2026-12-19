@@ -1,4 +1,6 @@
 import { test } from 'node:test'
+import mongoose from 'mongoose'
+import {encrypt} from '../src/care/security.js'
 import assert from 'node:assert/strict'
 import request from 'supertest'
 import jwt from 'jsonwebtoken'
@@ -11,7 +13,7 @@ const profile=()=>({verification:{status:'approved',documentPolicyVersion:2,docu
 const service={title:'Prenatal consultation',active:true,durationMin:45,priceInr:1200}
 const hours={weekly:[{dow:1,start:'09:00',end:'17:00'}],allowInstant:true,allowRequests:true}
 test('booking readiness checks credentials, approval, account, services, hours, modes and accepting',()=>{
- const ready=(p=profile(),u={status:'active'},ss=[service],a=hours)=>bookingReadiness(p,u,ss,a)
+ const ready=(p=profile(),u={status:'active'},ss=[service],a=hours)=>bookingReadiness(p,u,ss,a,Date.now(),true)
  assert.equal(ready().listed,true)
  for(const status of ['draft','pending','rejected','more_info']){const p=profile();p.verification.status=status;assert.equal(ready(p).listed,false)}
  for(const status of ['pending','suspended'])assert.equal(ready(profile(),{status}).listed,false)
@@ -28,16 +30,18 @@ test('approval reaches expert existing session; customer visibility follows serv
  process.env.JWT_SECRET='approval-sync-test-key-at-least-32-characters'
  const admin={id:'100000000000000000000001',role:'admin',status:'active',tokenVersion:0}
  const expert={id:'100000000000000000000002',_id:'100000000000000000000002',name:'Test Expert',email:'expert@example.test',role:'expert',status:'pending',emailVerified:false,tokenVersion:0,profile:{}}
- const e={...profile(),id:'200000000000000000000001',_id:'200000000000000000000001',user:expert.id,headline:'Prenatal expert',bank:{account:'private'},registration:'private'}
+ const e={...profile(),googleCipher:encrypt({calendarId:'test'}),id:'200000000000000000000001',_id:'200000000000000000000001',user:expert.id,headline:'Prenatal expert',bank:{account:'private'},registration:'private'}
  e.verification.status='pending';e.verification.checks=[false,false,false,false,false]
  e.markModified=()=>{};e.verification.toObject=function(){return {...this}};e.toObject=()=>({...e});e.save=async()=>e
  let services=[]
  t.mock.method(User,'find',()=>({distinct:async()=>[expert.id]}))
- t.mock.method(User,'findById',async id=>String(id)===admin.id?admin:expert)
+ const q=value=>({then:(ok,bad)=>Promise.resolve(value).then(ok,bad),select:()=>q(value),session:()=>q(value)})
+ t.mock.method(mongoose,'startSession',async()=>({withTransaction:fn=>fn(),endSession:async()=>{}}))
+ t.mock.method(User,'findById',id=>q(String(id)===admin.id?admin:expert))
  t.mock.method(User,'updateOne',async(_q,change)=>{Object.assign(expert,change.$set);return {modifiedCount:1,matchedCount:1}})
- t.mock.method(Expert,'findById',async()=>e);t.mock.method(Expert,'findOne',async()=>e)
+ t.mock.method(Expert,'findById',async()=>e);t.mock.method(Expert,'findOne',()=>q(e));t.mock.method(Expert,'updateOne',async(_q,change)=>{Object.assign(e,change.$set);return {matchedCount:1}})
  t.mock.method(Expert,'find',()=>{
-  const paged={sort:()=>paged,skip:()=>paged,limit:()=>paged,populate:()=>paged,lean:async()=>[{...e,user:expert}]}
+  const paged={select:()=>paged,sort:()=>paged,skip:()=>paged,limit:()=>paged,populate:()=>paged,lean:async()=>[{...e,user:expert}]}
   return paged
  })
  t.mock.method(Expert,'countDocuments',async()=>1)

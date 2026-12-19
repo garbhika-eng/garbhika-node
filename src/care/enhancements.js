@@ -1,4 +1,5 @@
 import {bookingReadiness} from './bookability.js'
+import {hasMeetCalendar} from './google.js'
 import {scheduledOn,scheduleLabel} from './schedules.js'
 import {credentialBlock} from './credentials.js'
 import {weeklyAdherence as adherence} from './schedules.js'
@@ -137,7 +138,7 @@ router.get('/experts', async (req, res) => {
   if (req.query.date) assert(/^\d{4}-\d{2}-\d{2}$/.test(req.query.date) && Number.isFinite(Date.parse(req.query.date)), 'Invalid date.')
   const includeAvailability = req.query.includeAvailability !== 'false'
   const [profiles, total] = await Promise.all([
-    Expert.find(filter).sort({ createdAt: 1, _id: 1 }).skip((page - 1) * limit).limit(limit).populate('user', 'name status').lean(),
+    Expert.find(filter).select('+googleCipher').sort({ createdAt: 1, _id: 1 }).skip((page - 1) * limit).limit(limit).populate('user', 'name status').lean(),
     Expert.countDocuments(filter),
   ])
 
@@ -160,7 +161,7 @@ router.get('/experts', async (req, res) => {
     if (!e.user) continue
     const key = String(e.user._id)
     const offered = servicesByExpert.get(key) || []
-    const readiness = bookingReadiness(e, e.user, offered, availabilityByExpert.get(key))
+    const readiness = bookingReadiness(e, e.user, offered, availabilityByExpert.get(key), Date.now(), hasMeetCalendar(e))
     let nextAvailable = null
     if (includeAvailability && readiness.listed && readiness.modes.instant) {
       for (const service of offered) {
