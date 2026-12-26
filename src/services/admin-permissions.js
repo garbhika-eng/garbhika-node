@@ -17,6 +17,8 @@ export const ADMIN_PERMISSION_OPTIONS = Object.freeze({
   'payouts.read': 'View payout records',
   'audit.read': 'View audit history',
   'settings.read': 'View operational settings',
+  'content.read': 'View blogs, glossary and knowledge base',
+  'content.manage': 'Write and publish blogs, glossary and knowledge base',
 })
 
 export const ADMIN_PERMISSION_KEYS = Object.freeze(Object.keys(ADMIN_PERMISSION_OPTIONS))
@@ -35,6 +37,7 @@ const impliedPermissions = Object.freeze({
   'inquiries.manage': ['inquiries.read'],
   'moderation.manage': ['moderation.read'],
   'groups.manage': ['groups.read'],
+  'content.manage': ['content.read'],
 })
 
 export function hasAdminPermission(grants, permission) {
@@ -58,6 +61,8 @@ export function permissionForAdminRequest(method, path) {
   if (/^\/admin\/experts\/[^/]+\/photo\/?$/.test(route)) return verb === 'GET' || verb === 'HEAD' ? 'experts.read' : 'experts.review'
   if (/^\/admin\/experts\/[^/]+\/(?:verification|documents|settings)(?:\/|$)/.test(route)) return 'experts.review'
   if (/^\/experts\/[^/]+\/(?:verification|documents)(?:\/|$)/.test(route)) return 'experts.review'
+
+  if (/^\/care\/content(?:\/|$)/.test(careRoute)) return verb === 'GET' || verb === 'HEAD' ? 'content.read' : 'content.manage'
 
   if(careRoute==='/care/customers' && ['GET','HEAD'].includes(verb)) return 'bookings.customer_lookup'
   if (/^\/care\/(?:customers|users)(?:\/|$)/.test(careRoute) || route === '/users' || /^\/users\/[^/]+$/.test(route))

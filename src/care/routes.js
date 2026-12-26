@@ -569,7 +569,7 @@ async function auditTargets(rows){
 }
 router.get('/admin/care/audit',...admin,async(req,res)=>{
  const p=page(req),rows=await AuditLog.find().sort({createdAt:-1}).skip((p.page-1)*p.limit).limit(p.limit),labels=await auditTargets(rows)
- res.json({items:rows.map(r=>({...r.toObject(),target:labels.get(String(r.resourceId))||''})),...p,total:await AuditLog.countDocuments()})
+ res.json({items:rows.map(r=>({...r.toObject(),target:labels.get(String(r.resourceId))||(r.resource==='content'&&r.details?.title)||''})),...p,total:await AuditLog.countDocuments()})
 })
 // Replace legacy admin metadata reads to prevent accidental exposure of customer profile/context.
 router.get('/admin/users',...admin,async(req,res)=>list(res,User,{role:{$in:['mother','user']}},req,null,'name email role status emailVerified createdAt'))

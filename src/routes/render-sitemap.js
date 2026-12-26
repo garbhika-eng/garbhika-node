@@ -1,4 +1,18 @@
+import mongoose from 'mongoose'
+import { ContentItem } from '../content/models.js'
+
 const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' }
+
+// Published blog posts, glossary terms and help articles. The sitemap still works if this fails.
+async function articlePaths() {
+  if (mongoose.connection.readyState !== 1) return []
+  try {
+    const rows = await ContentItem.find({ status: 'published' }).select('type slug').limit(40000).lean()
+    return rows.map(row => `/${row.type === 'kb' ? 'knowledge-base' : row.type}/${row.slug}/`)
+  } catch {
+    return []
+  }
+}
 
 export async function renderSitemap(_req, res) {
   res.set('Cache-Control', 'no-store')
@@ -14,7 +28,7 @@ export async function renderSitemap(_req, res) {
     if (!Array.isArray(paths) || !paths.includes('/') || paths.length > 50000) {
       throw new Error('Invalid public-page manifest')
     }
-    const entries = [...new Set(paths)].map((path) => {
+    const entries = [...new Set([...paths, ...await articlePaths()])].map((path) => {
       if (typeof path !== 'string' || !/^\/(?:[a-z0-9][a-z0-9-]*\/)*$/.test(path)) {
         throw new Error('Invalid public page path')
       }

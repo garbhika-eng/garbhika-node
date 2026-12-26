@@ -19,10 +19,11 @@ import rateLimit from 'express-rate-limit'
 import authRoutes from './routes/auth.routes.js'
 import publicRoutes from './routes/public.routes.js'
 import contentRoutes from './routes/content.routes.js'
+import articleRoutes from './content/routes.js'
 import customerRoutes from './routes/customer.routes.js'
 import expertPhotoRoutes from './care/expert-photo.js'
 import adminRoutes from './routes/admin.routes.js'
-import { requireAuth } from './middleware/auth.js'
+import { requireAdmin, requireAuth } from './middleware/auth.js'
 import { errorHandler, notFound } from './middleware/error.js'
 import { ensureBody, requestId } from './middleware/requestId.js'
 
@@ -60,6 +61,7 @@ export function createApp() {
   // Files are the only large requests: accept them on the upload routes alone, and only after sign-in.
   app.post(['/api/care/documents', '/api/expert/profile/verification-image', '/api/expert/profile/photo'],
     requireAuth, express.json({ limit: '15mb' }))
+  app.post('/api/admin/care/content/images', requireAuth, requireAdmin, express.json({ limit: '8mb' }))
   app.use(express.json({ limit: '1mb' }))
   app.use(ensureBody)
   app.use(morgan(process.env.NODE_ENV === 'production' ? ':id :remote-addr :method :safe-url :status :res[content-length] - :response-time ms' : 'dev'))
@@ -114,6 +116,7 @@ export function createApp() {
   }), authRoutes)
   app.post('/api/expert/profile/photo', strict(20))
   app.use('/api', expertPhotoRoutes)
+  app.use('/api', articleRoutes)
   app.use('/api',documentRoutes)
   app.use('/api',groupRoutes)
   app.use('/api',receiptRoutes)

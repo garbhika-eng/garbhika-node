@@ -23,7 +23,7 @@ const userSchema = new mongoose.Schema(
     statusBeforeSuspension: String,
     notificationChannels: {email:{type:Boolean,default:true},inapp:{type:Boolean,default:true},push:{type:Boolean,default:false},whatsapp:{type:Boolean,default:false}}, notificationPhone:String,
     adminUsername: { type: String, default: null, trim: true, lowercase: true },
-    adminPermissions: { type: [String], enum: ['overview.read','experts.read','experts.review','bookings.read','bookings.manage','users.read','users.manage','payments.read','payments.refund','inquiries.read','inquiries.manage','moderation.read','moderation.manage','groups.read','groups.manage','payouts.read','audit.read','settings.read'], default: [] },
+    adminPermissions: { type: [String], enum: ['overview.read','experts.read','experts.review','bookings.read','bookings.manage','users.read','users.manage','payments.read','payments.refund','inquiries.read','inquiries.manage','moderation.read','moderation.manage','groups.read','groups.manage','payouts.read','audit.read','settings.read','content.read','content.manage'], default: [] },
     envManagedAdmin: { type: Boolean, default: false },
     adminCredentialFingerprint: { type: String, select: false },
     emailVerified: { type: Boolean, default: false },
