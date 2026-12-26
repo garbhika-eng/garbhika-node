@@ -20,6 +20,7 @@ const userSchema = new mongoose.Schema(
     role: { type: String, enum: ['user', 'mother', 'expert', 'admin', 'superadmin', 'staff'], default: 'mother' },
     status: { type: String, enum: ['active','pending','suspended','deleted'], default: 'active' },
     lastLoginAt: Date, interfaceLanguage:{type:String,default:null},
+    statusBeforeSuspension: String,
     notificationChannels: {email:{type:Boolean,default:true},inapp:{type:Boolean,default:true},push:{type:Boolean,default:false},whatsapp:{type:Boolean,default:false}}, notificationPhone:String,
     adminUsername: { type: String, default: null, trim: true, lowercase: true },
     adminPermissions: { type: [String], enum: ['overview.read','experts.read','experts.review','bookings.read','bookings.manage','users.read','users.manage','payments.read','payments.refund','inquiries.read','inquiries.manage','moderation.read','moderation.manage','groups.read','groups.manage','payouts.read','audit.read','settings.read'], default: [] },

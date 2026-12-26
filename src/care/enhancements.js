@@ -12,9 +12,9 @@ import Booking from '../models/Booking.js'
 import AuditLog from '../models/AuditLog.js'
 import { requireAuth, requireRole, requireExpertWorkspaceRead, isReadOnlyExpert, requireAdminAccess } from '../middleware/auth.js'
 import { assert, clean } from '../utils/validation.js'
-import { Mother, Expert, Service, Availability, Note, Task, TaskCheck, Journal, LiveNote, RefundRequest, CareTemplate, Settings, Payout, Thread, Group, AccessLog, CommunityPost } from './models.js'
+import { Mother, Expert, Service, Availability, Note, Task, TaskCheck, Journal, LiveNote, RefundRequest, CareTemplate, Settings, Payout, Thread, Group, AccessLog, CommunityPost, Message } from './models.js'
 import { requireMotherBookingProfile } from './mother-profile.js'
-import { alert, slotsFor, refundBooking, transaction, motherFor, createBooking } from './booking.js'
+import { alert, slotsFor, refundBooking, transaction, motherFor, createBooking, activeExpertIds } from './booking.js'
 import { cancellationPolicy, DAY, MIN, istDate, plans, redFlags } from './policy.js'
 import { encrypt, decrypt } from './security.js'
 import { sharedHealth } from './health.js'
@@ -96,8 +96,18 @@ router.get('/admin/care/overview',...admin,async(req,res)=>{
  const terminal=rows.filter(b=>['completed','no_show_mother','no_show_expert'].includes(b.status))
  const byService={};for(const b of rows){const k=b.service?.title||'Consultation';byService[k]=(byService[k]||0)+1}
  const gmv=paid.reduce((s,b)=>s+b.payment.amount,0),refundsInr=paid.reduce((s,b)=>s+(b.payment.refundedInr||0),0)
+ const active=await activeExpertIds(),dead=['expired','declined','cancelled','cancelled_by_mother','cancelled_by_expert','cancelled_by_admin']
+ const {Review}=await import('./models.js')
+ const queue={
+  reportedReviews:await Review.countDocuments({reportReason:{$exists:true,$ne:''}}),
+  reportedMessages:await Message.countDocuments({reported:true}),
+  reportedPosts:await CommunityPost.countDocuments({'reports.0':{$exists:true},status:'visible'}),
+  pendingDocuments:await Expert.countDocuments({'verification.status':'approved','verification.documents.status':'pending'}),
+  affectedSessions:await Booking.countDocuments({status:{$in:['held','requested','proposed','confirmed','in_progress']},expert:{$exists:true,$nin:active},$or:[{endAt:{$gt:new Date()}},{endAt:null}]}),
+  unfinishedSessions:await Booking.countDocuments({status:{$in:['confirmed','in_progress']},endAt:{$ne:null,$lte:new Date()}}),
+ }
  const payoutRows=await Payout.find().select('gross fee');const netRevenue=payoutRows.reduce((s,p)=>s+p.fee,0)
- res.json({mothers:await User.countDocuments({role:{$in:['user','mother']},status:'active'}),experts:await Expert.countDocuments({'verification.status':'approved',accepting:true}),sessions:rows.length,gmv,refundsInr,netRevenue,byService,confirmRate:requests.length?Math.round(requests.filter(b=>['confirmed','in_progress','completed'].includes(b.status)).length/requests.length*100):0,noShowRate:terminal.length?Math.round(terminal.filter(b=>b.status.startsWith('no_show')).length/terminal.length*100):0,pendingExperts:await Expert.countDocuments({'verification.status':{$in:['pending','more_info']}}),pendingRequests:requests.filter(b=>['requested','proposed'].includes(b.status)).length,refunds:await RefundRequest.countDocuments({status:'pending'}),reportedReviews:await (await import('./models.js')).Review.countDocuments({reportReason:{$exists:true,$ne:''}})})
+ res.json({mothers:await User.countDocuments({role:{$in:['user','mother']},status:'active'}),experts:await Expert.countDocuments({'verification.status':'approved',accepting:true}),sessions:rows.filter(b=>!dead.includes(b.status)).length,gmv,refundsInr,netRevenue,byService,confirmRate:requests.length?Math.round(requests.filter(b=>['confirmed','in_progress','completed'].includes(b.status)).length/requests.length*100):0,noShowRate:terminal.length?Math.round(terminal.filter(b=>b.status.startsWith('no_show')).length/terminal.length*100):0,pendingExperts:await Expert.countDocuments({'verification.status':'pending'}),pendingRequests:requests.filter(b=>['requested','proposed'].includes(b.status)).length,refunds:await RefundRequest.countDocuments({status:'pending'}),...queue})
 })
 router.put('/admin/care/settings',...admin,requireRole('superadmin'),async(req,res)=>{
  const {key,value}=req.body
@@ -120,19 +130,50 @@ router.post('/groups/:id/leave',...mother,async(req,res)=>{
  await transaction(async session=>{await Group.updateOne({_id:group.id},{$pull:{registrations:{mother:req.user.id}}},{session});if(r)await GroupRegistration.updateOne({_id:r.id},{$set:{status:'expired'}},{session})});res.json({ok:true})
 })
 router.get('/expert/attention',...expert,async(req,res)=>{
- const items=[]
- for(const b of await Booking.find({expert:req.user.id,status:'completed',endAt:{$lte:new Date(Date.now()-DAY)}}).select('_id endAt'))if(!await Note.exists({booking:b.id,status:'published'}))items.push({title:'Session note overdue',detail:'Publish the note for '+istDate(b.endAt)+' to release payout.',bookingId:b.id})
- const clientIds=await Booking.find({expert:req.user.id,status:{$in:['confirmed','in_progress','completed']}}).distinct('mother')
+ const me=req.user.id,items=[],now=new Date()
+ const profile=await Expert.findOne({user:me}).select('safetyOnCall')
+ // Messages flagged for safety: the expert in the chat always sees them; the on-call expert sees all of them.
+ const mine=profile?.safetyOnCall?null:await Thread.find({expert:me}).distinct('_id')
+ const flaggedMessages=await Message.find({safetyFlag:true,reported:true,createdAt:{$gte:new Date(+now-7*DAY)},...(mine?{thread:{$in:mine}}:{})}).select('thread createdAt').sort({createdAt:-1}).limit(20)
+ for(const msg of flaggedMessages){
+  const t=await Thread.findById(msg.thread).populate('mother','name email notificationPhone').populate('expert','name')
+  if(!t?.mother)continue
+  const record=await Mother.findOne({user:t.mother._id}).select('notificationPhone'),phone=record?.notificationPhone||t.mother.notificationPhone
+  items.push({kind:'safety',urgent:true,title:'Urgent message needs a safety check',detail:`${t.mother.name} · chat with ${t.expert?.name||'an expert'}`,contact:[phone,t.mother.email].filter(Boolean).join(' · '),at:msg.createdAt,ownChat:String(t.expert?._id)===me})
+  await AccessLog.create({actor:me,mother:t.mother._id,resource:'safety-alert'})
+ }
+ const clientIds=await Booking.find({expert:me,status:{$in:['confirmed','in_progress','completed']}}).distinct('mother')
  // Flag status only. Journal text is available exclusively through consent-checked client details.
  const consenting=await Mother.find({user:{$in:clientIds},'consents.shareMedical':true}).distinct('user')
- const flagged=await Journal.find({mother:{$in:consenting},shared:true,redFlag:true,acknowledgedAt:null}).select('mother date')
- for(const j of flagged){items.push({title:'Client follow-up',detail:'A shared check-in needs follow-up.',motherId:j.mother});await AccessLog.create({actor:req.user.id,mother:j.mother,resource:'journal'})}
- const a=await Availability.findOne({expert:req.user.id});if(!a?.weekly?.length)items.push({title:'No weekly availability',detail:'Add open hours in Calendar.'})
+ const coached=await Mother.find({coach:me}).distinct('user')
+ const clients=new Set(clientIds.map(String))
+ const flagged=await Journal.find({redFlag:true,followedUpBy:{$ne:me},date:{$gte:istDate(new Date(+now-30*DAY))},$or:[{mother:{$in:consenting},shared:true},{mother:{$in:coached}}]}).select('mother date').populate('mother','name').sort({date:-1}).limit(50)
+ for(const j of flagged){
+  if(!j.mother)continue
+  items.push({kind:'checkin',urgent:true,title:'Urgent symptom check-in',detail:`${j.mother.name} · ${j.date}`,motherId:j.mother._id,journalId:j._id,client:clients.has(String(j.mother._id))})
+  await AccessLog.create({actor:me,mother:j.mother._id,resource:'journal'})
+ }
+ for(const b of await Booking.find({expert:me,status:{$in:['confirmed','in_progress']},endAt:{$ne:null,$lte:now}}).select('mother name endAt').populate('mother','name').sort({endAt:1}).limit(50))
+  items.push({kind:'complete',title:'Session waiting to be marked complete',detail:`${b.mother?.name||b.name} · ${istDate(b.endAt)}`,bookingId:b.id})
+ for(const b of await Booking.find({expert:me,status:'completed',endAt:{$lte:new Date(+now-DAY)}}).select('mother name endAt').populate('mother','name').sort({endAt:-1}).limit(100))
+  if(!await Note.exists({booking:b.id,status:'published'}))items.push({kind:'note',title:'Session note overdue',detail:`${b.mother?.name||b.name} · ${istDate(b.endAt)} · publish it to release the payout`,bookingId:b.id,motherId:b.mother?._id})
+ const a=await Availability.findOne({expert:me});if(!a?.weekly?.length)items.push({kind:'availability',title:'No weekly availability',detail:'Add open hours in Calendar.'})
  res.json({items})
+})
+router.post('/expert/attention/:id/followed-up',...expert,async(req,res)=>{
+ const me=req.user.id,j=await Journal.findById(id(req.params.id));assert(j?.redFlag,'Check-in not found.',404)
+ const coached=await Mother.exists({user:j.mother,coach:me})
+ const shared=j.shared&&await Mother.exists({user:j.mother,'consents.shareMedical':true})&&await Booking.exists({expert:me,mother:j.mother,status:{$in:['confirmed','in_progress','completed']}})
+ assert(coached||shared,'This client is not in your care.',403)
+ await Journal.updateOne({_id:j.id},{$addToSet:{followedUpBy:me},$set:{followedUpAt:new Date()}})
+ await audit(req,'care.follow_up',j.id,null,{mother:String(j.mother)},'Urgent check-in followed up')
+ res.json({ok:true})
 })
 router.get('/experts', async (req, res) => {
   const filter = { 'verification.status': 'approved', ...completeProfileQuery() }
   if (req.query.service) filter.user = { $in: await Service.distinct('expert', { type: req.query.service, active: true }) }
+  // A suspended or re-reviewed account must not be listed, whatever its profile says.
+  filter.$and = [...(filter.$and || []), { user: { $in: await User.find({ role: 'expert', status: 'active' }).distinct('_id') } }]
   const requestedPage = Number(req.query.page)
   const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1
   const limit = Math.max(1, Math.min(100, Math.trunc(Number(req.query.limit) || 25)))

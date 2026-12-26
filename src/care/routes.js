@@ -24,7 +24,7 @@ import { assert,clean,passwordOk,validEmail,safeUser } from '../utils/validation
 import { Mother,Expert,Service,Availability,Note,Task,TaskCheck,Journal,Thread,Message,Group,Review,Subscription,Payout,Notification,AccessLog,Settings,CareTemplate,Document,GroupRegistration } from './models.js'
 import { encrypt,decrypt } from './security.js'
 import { isMother,isAdmin,plans,services,redFlags,DAY,HOUR,MIN,istDate,pregnancy,payoutFor,validDate } from './policy.js'
-import { motherFor,createBooking,slotsFor,availabilityFor,confirmRequest,cancelBooking,refundBooking,transaction,alert,both,checkSlot,onConfirmed,lockParticipants,bookingDay } from './booking.js'
+import { motherFor,createBooking,slotsFor,availabilityFor,confirmRequest,cancelBooking,refundBooking,transaction,alert,both,checkSlot,onConfirmed,lockParticipants,bookingDay,findCoach,activeExpertIds,completeSession,upcomingFor,notifySessions,sessionSummary,recalculateRating } from './booking.js'
 import { createSubscription,mockPayment } from './payments.js'
 import { paymentMock,razor } from './integrations.js'
 import { joinToken } from './video.js'
@@ -82,7 +82,7 @@ router.post('/expert/apply',async(req,res)=>{
  }
 })
 router.get('/me/dashboard',...mother,async(req,res)=>{
- const m=await motherFor(req.user),bookings=await Booking.find({mother:req.user.id,status:{$in:['confirmed','requested','proposed','held','in_progress']}}).populate('service').sort({startAt:1}).limit(30)
+ const m=await motherFor(req.user),bookings=await Booking.find({mother:req.user.id,status:{$in:['confirmed','requested','proposed','held','in_progress']},$or:[{endAt:{$gt:new Date()}},{endAt:null}]}).populate('service').sort({startAt:1}).limit(30)
  const tasks=await Task.find({mother:req.user.id,$or:[{endAt:{$exists:false}},{endAt:null},{endAt:{$gte:new Date()}}]}).populate('expert','name')
  const checks=await TaskCheck.find({mother:req.user.id,date:istDate()})
  const latestNote=await Note.findOne({mother:req.user.id,status:'published'}).sort({publishedAt:-1})
@@ -102,7 +102,7 @@ router.put('/me/care-profile',...mother,async(req,res)=>{
  m.consents=next;m.stage=b.stage;m.dueDate=validDate(b.dueDate)?b.dueDate:undefined;m.lmpDate=validDate(b.lmpDate)?b.lmpDate:undefined;m.babyDob=validDate(b.babyDob)?b.babyDob:undefined;m.firstPregnancy=b.firstPregnancy===true
  m.language=clean(b.language).slice(0,80)||'English';m.interests=Array.isArray(b.interests)?b.interests.slice(0,7).map(x=>clean(x).slice(0,80)):[]
  if(b.medical){const medical={};for(const k of ['obName','hospital','bloodGroup','conditions','allergies','emergencyContact'])medical[k]=String(b.medical[k]||'').slice(0,1000);m.medicalCipher=encrypt(medical)}
- if(!m.coach){const coach=await Expert.findOne({isCoach:true,'verification.status':'approved'});m.coach=coach?.user}
+ if(!m.coach){const coach=await findCoach();m.coach=coach?.user}
  await m.save();req.user.profile={...req.user.profile.toObject(),stage:b.stage==='pregnant'?'Pregnant':b.stage==='postpartum'?'Postpartum':'Planning pregnancy',dueDate:b.dueDate||'',services:m.interests,language:m.language,completed:true};await req.user.save()
  if(m.coach)await Thread.updateOne({mother:req.user.id,expert:m.coach},{$max:{closesAt:new Date(Date.now()+365*DAY)}},{upsert:true})
  res.json({profile:m,user:{...safeUser(req.user),bookingProfileComplete:true}})
@@ -114,14 +114,31 @@ router.post('/me/delete-account',...mother,async(req,res)=>{const m=await mother
 router.post('/me/cancel-deletion',...mother,async(req,res)=>{await Mother.updateOne({user:req.user.id},{$unset:{deletionAt:1}});res.json({ok:true})})
 router.get('/me/notifications',...auth,async(req,res)=>list(res,Notification,{user:req.user.id},req))
 router.patch('/me/notifications/:id',...auth,async(req,res)=>{await Notification.updateOne({_id:id(req.params.id),user:req.user.id},{$set:{readAt:new Date()}});res.json({ok:true})})
+const OPEN=['held','confirmed','in_progress'],ASKING=['requested','proposed']
+// Which sessions each dashboard tab shows. A session whose end time has passed is history, whatever its status.
+function bookingView(view){
+ const now=new Date(),stale=new Date(Date.now()-DAY)
+ const ahead={$or:[{endAt:{$gt:now}},{endAt:null,preferredDate:{$gt:stale}}]},behind={$or:[{endAt:{$ne:null,$lte:now}},{endAt:null,preferredDate:{$lte:stale}}]}
+ if(view==='upcoming')return {filter:{$and:[{status:{$in:OPEN}},ahead]},sort:{startAt:1,createdAt:-1}}
+ if(view==='requests')return {filter:{status:{$in:ASKING}},sort:{createdAt:-1}}
+ if(view==='past')return {filter:{$or:[{status:{$nin:[...OPEN,...ASKING]}},{$and:[{status:{$in:OPEN}},behind]}]},sort:{startAt:-1,createdAt:-1}}
+ if(view==='unfinished')return {filter:{status:{$in:['confirmed','in_progress']},endAt:{$ne:null,$lte:now}},sort:{endAt:1}}
+ if(view==='today'){const start=new Date(istDate()+'T00:00:00+05:30');return {filter:{status:{$in:['confirmed','in_progress','completed']},startAt:{$gte:start,$lt:new Date(+start+DAY)}},sort:{startAt:1}}}
+ return {filter:{},sort:{createdAt:-1}}
+}
 router.get('/care/bookings',...auth,async(req,res)=>{
  assert(isMother(req.user)||req.user.role==='expert'||isAdmin(req.user),'This role cannot access bookings.',403)
  const filter=isMother(req.user)?{$or:[{mother:req.user.id},{user:req.user.id}]}:req.user.role==='expert'?{expert:req.user.id}:{}
  if(req.query.status)filter.status=req.query.status
- const readOnly=isReadOnlyExpert(req.user)
- const p=page(req),q=Booking.find(filter).populate([{path:'service'},{path:'mother',select:'name'},{path:'expert',select:'name'}]).select(readOnly?'name mother service startAt endAt preferredDate status createdBy request.date request.window request.expiresAt payment.kind payment.amount payment.status payment.captured':'-request.noteCipher +intakeCipher').sort({createdAt:-1}).skip((p.page-1)*p.limit).limit(p.limit)
+ const readOnly=isReadOnlyExpert(req.user),view=bookingView(req.query.view),query={...filter,$and:[view.filter]}
+ const p=page(req),q=Booking.find(query).populate([{path:'service'},{path:'mother',select:'name'},{path:'expert',select:'name'}]).select(readOnly?'name mother service startAt endAt preferredDate status createdBy request.date request.window request.expiresAt payment.kind payment.amount payment.status payment.captured':'-request.noteCipher +intakeCipher').sort(view.sort).skip((p.page-1)*p.limit).limit(p.limit)
  const items=await q
- res.json({items:items.map(b=>{const value=b.toObject();if(readOnly)return value;value.reason=b.intakeCipher&&!isAdmin(req.user)?decrypt(b.intakeCipher,''):'';delete value.intakeCipher;if(isAdmin(req.user)&&value.meeting)delete value.meeting.url;return value}),...p,total:await Booking.countDocuments(filter)})
+ const done=items.filter(b=>b.status==='completed').map(b=>b._id)
+ const reviewed=new Set(done.length&&isMother(req.user)?(await Review.distinct('booking',{booking:{$in:done}})).map(String):[])
+ const notes=new Map(done.length&&!isAdmin(req.user)?(await Note.find({booking:{$in:done},...(isMother(req.user)?{status:'published'}:{expert:req.user.id})}).select('booking status')).map(n=>[String(n.booking),n.status]):[])
+ let summary
+ if(req.query.summary){const count=name=>Booking.countDocuments({...filter,$and:[bookingView(name).filter]});const [today,requests,unfinished]=await Promise.all([count('today'),count('requests'),count('unfinished')]);summary={today,requests,unfinished}}
+ res.json({items:items.map(b=>{const value=b.toObject();if(readOnly)return value;value.reason=b.intakeCipher&&!isAdmin(req.user)?decrypt(b.intakeCipher,''):'';delete value.intakeCipher;if(isAdmin(req.user)&&value.meeting)delete value.meeting.url;value.reviewed=reviewed.has(b.id);value.noteStatus=notes.get(b.id)||null;return value}),...p,total:await Booking.countDocuments(query),...(summary?{summary}:{})})
 })
 router.post('/bookings',...mother,async(req,res)=>{const booking=await createBooking(req.user,req.body);res.status(201).json({booking,keyId:process.env.RAZORPAY_KEY_ID,mock:paymentMock()})})
 router.post('/bookings/:id/mock-payment',...auth,async(req,res)=>{assert(isMother(req.user)||isAdmin(req.user),'Payment access denied.',403);const b=await ownBooking(req);res.json({booking:await mockPayment(b)})})
@@ -153,18 +170,22 @@ router.post('/bookings/:id/propose',...expert,async(req,res)=>{
  const b=await ownBooking(req);assert(b.status==='requested'&&+b.request.expiresAt>Date.now(),'Request is no longer open.',409)
  assert(Array.isArray(req.body.slots)&&req.body.slots.length>=1&&req.body.slots.length<=3&&new Set(req.body.slots.map(s=>+new Date(s))).size===req.body.slots.length,'Propose one to three available slots.')
  const service=await Service.findById(b.service);for(const s of req.body.slots)await checkSlot(service,s)
- b.proposals=req.body.slots;b.status='proposed';await b.save();await alert(b.mother,'booking.proposed','New session times proposed','Select a proposed time from Sessions.',{bookingId:b.id});res.json({booking:b})
+ // The mother gets a fresh day to answer.
+ b.proposals=req.body.slots;b.status='proposed';b.request.expiresAt=new Date(Date.now()+DAY);await b.save();await alert(b.mother,'booking.proposed','New session times proposed','Choose one of the proposed times in Sessions within 24 hours.',{bookingId:b.id});res.json({booking:b})
 })
-router.post('/bookings/:id/choose',...mother,async(req,res)=>{const b=await ownBooking(req);assert(b.status==='proposed'&&b.proposals.some(x=>+x===+new Date(req.body.startAt)),'Choose one of the proposed slots.');res.json({booking:await confirmRequest(b,req.body.startAt)})})
+router.post('/bookings/:id/choose',...mother,async(req,res)=>{const b=await ownBooking(req);assert(b.status==='proposed'&&b.proposals.some(x=>+x===+new Date(req.body.startAt)),'Choose one of the proposed slots.');res.json({booking:await confirmRequest(b,req.body.startAt,{chosenByMother:true})})})
 router.post('/bookings/:id/decline',...expert,async(req,res)=>{const b=await ownBooking(req);assert(['requested','proposed'].includes(b.status),'Request is no longer open.',409);assert(clean(req.body.reason).length>=3,'A decline reason is required.');b.status='declined';b.cancel={by:'expert',at:new Date(),reason:clean(req.body.reason)};b.payment.refundFraction=1;await b.save();await refundBooking(b,1);await both(b,'booking.declined','Session request declined');res.json({booking:b})})
 router.post('/bookings/:id/complete-meet', ...expert, async (req, res) => {
-  const booking = await Booking.findOneAndUpdate({
-    _id: id(req.params.id), expert: req.user.id, status: { $in: ['confirmed', 'in_progress'] },
-    'meeting.state': 'ready', endAt: { $lte: new Date() },
-  }, { $set: { status: 'completed' } }, { new: true })
-  assert(booking, 'This Meet session cannot be marked complete yet.', 409)
-  await both(booking, 'session.completed', 'Session completed')
+  const booking = await completeSession({ _id: id(req.params.id), expert: req.user.id })
+  assert(booking, 'A session can be marked complete once its end time has passed.', 409)
   res.json({ booking })
+})
+router.post('/admin/bookings/:id/complete',...admin,async(req,res)=>{
+ assert(clean(req.body.reason).length>=3,'Add a short reason.')
+ const booking=await completeSession({_id:id(req.params.id)})
+ assert(booking,'Only a confirmed session whose end time has passed can be marked complete.',409)
+ await audit(req,'booking.completed_by_admin',booking.id,null,{status:'completed'},req.body.reason)
+ res.json({ok:true})
 })
 router.get('/bookings/:id/join-token',...auth,requireWritableWorkspace,async(req,res)=>res.json(await joinToken(await ownBooking(req),req.user,{audioOnly:req.query.audioOnly==='true'})))
 router.get('/expert/profile/booking-readiness',...expert,async(req,res)=>{
@@ -175,7 +196,7 @@ router.get('/expert/profile/booking-readiness',...expert,async(req,res)=>{
 })
 router.get('/expert/profile',...expert,async(req,res)=>{
  const profile=await Expert.findOne({user:req.user.id})
- res.set('Cache-Control','no-store').json({profile,services:await Service.find({expert:req.user.id}),completion:profileCompletion(profile)})
+ res.set('Cache-Control','no-store').json({profile,services:await Service.find({expert:req.user.id,archived:{$ne:true}}),completion:profileCompletion(profile)})
 })
 router.put('/expert/profile',...expert,async(req,res)=>{
  const e=await Expert.findOne({user:req.user.id});assert(e,'Profile not found.',404)
@@ -210,6 +231,12 @@ router.post('/expert/services',...expert,async(req,res)=>{
  const fields={type:b.type,title:clean(b.title),durationMin:Number(b.durationMin),priceInr:Number(b.priceInr),active:b.active!==false}
  const s=b.id?await Service.findOneAndUpdate({_id:id(b.id),expert:req.user.id},{$set:fields},{new:true,runValidators:true}):await Service.create({expert:req.user.id,...fields});assert(s,'Service not found.',404);res.json({service:s})
 })
+// A service that was ever booked is kept (hidden) so past sessions still show what they were.
+router.delete('/expert/services/:id',...expert,async(req,res)=>{
+ const s=await Service.findOne({_id:id(req.params.id),expert:req.user.id,archived:{$ne:true}});assert(s,'Service not found.',404)
+ if(await Booking.exists({service:s._id})){s.active=false;s.archived=true;await s.save()}else await s.deleteOne()
+ res.json({removed:true})
+})
 router.get('/expert/availability',...expertRead,async(req,res)=>{
  if(!isReadOnlyExpert(req.user))return res.json(await availabilityFor(req.user.id))
  const expertId=req.user.id
@@ -236,6 +263,7 @@ router.post('/bookings/:id/note',...expert,async(req,res)=>{
  const existing=await Note.findOne({booking:b.id}).select('+privateCipher')
  if(existing?.publishedAt)assert(Date.now()-+existing.publishedAt<DAY,'Published notes can be edited only within 24 hours.',403)
  const input=req.body;assert(clean(input.summary).length>=3&&['draft','published'].includes(input.status),'Enter a summary and valid note status.')
+ assert(!(existing?.publishedAt&&input.status==='draft'),'This note is already with the mother. Publish your changes instead; saving it as a draft would hide it.',409)
  const data={expert:req.user.id,mother:b.mother,summary:clean(input.summary).slice(0,10000),recommendations:(input.recommendations||[]).slice(0,50).map(x=>clean(x).slice(0,1000)),privateCipher:encrypt(clean(input.privateNotes).slice(0,10000)),medicalFlag:input.medicalFlag===true,status:input.status}
  if(existing){existing.versions.push({at:new Date(),summary:existing.summary,recommendations:existing.recommendations,privateCipher:existing.privateCipher});Object.assign(existing,data);if(input.status==='published'&&!existing.publishedAt)existing.publishedAt=new Date();await existing.save()}
  else await Note.create({booking:b.id,...data,publishedAt:input.status==='published'?new Date():undefined})
@@ -247,9 +275,16 @@ router.get('/me/journal',...mother,async(req,res)=>{const {page:p,limit}=page(re
 router.post('/me/journal',...mother,async(req,res)=>{
  await loadCarePolicy()
  assert(Number.isInteger(req.body.mood)&&req.body.mood>=1&&req.body.mood<=5,'Choose a mood from 1 to 5.');const symptoms=Array.isArray(req.body.symptoms)?req.body.symptoms.slice(0,25).map(x=>clean(x).slice(0,80)):[]
- const m=await motherFor(req.user),redFlag=symptoms.some(x=>redFlags.includes(x)),date=istDate()
- const entry=await Journal.findOneAndUpdate({mother:req.user.id,date},{$set:{mood:req.body.mood,symptoms,noteCipher:encrypt(clean(req.body.note).slice(0,5000)),shared:req.body.shared===undefined?m.consents.shareMedical:req.body.shared===true,redFlag}},{upsert:true,new:true,runValidators:true})
- if(redFlag){await alert(m.coach,'journal.redflag','Urgent symptom check-in','A client has acknowledged a symptom requiring clinical contact.',{motherId:req.user.id},`redflag:${entry.id}:coach`);const admins=await User.find({role:{$in:['admin','superadmin']}});for(const a of admins)await alert(a.id,'journal.redflag','Urgent care follow-up required','Contact the assigned coach; health details are restricted.',{motherId:req.user.id},`redflag:${entry.id}:${a.id}`)}
+ const m=await motherFor(req.user),red=symptoms.filter(x=>redFlags.includes(x)).sort(),redFlag=red.length>0,date=istDate()
+ const previous=await Journal.findOne({mother:req.user.id,date}).select('symptoms followedUpBy followedUpAt')
+ const added=red.some(x=>!previous?.symptoms.includes(x)),reopen=redFlag&&(added||previous?.followedUpBy?.length>0)
+ const entry=await Journal.findOneAndUpdate({mother:req.user.id,date},{$set:{mood:req.body.mood,symptoms,noteCipher:encrypt(clean(req.body.note).slice(0,5000)),shared:req.body.shared===undefined?m.consents.shareMedical:req.body.shared===true,redFlag},...(reopen?{$unset:{followedUpBy:1,...(added?{acknowledgedAt:1}:{})}}:{})},{upsert:true,new:true,runValidators:true})
+ if(redFlag){
+  // A new symptom, or a check-in after someone already followed up, alerts again; saving the same entry twice does not.
+  const key=`redflag:${entry.id}:${red.join('|')}:${+(previous?.followedUpAt||0)}`,info={motherId:req.user.id,private:true}
+  await alert(m.coach,'journal.redflag','Urgent symptom check-in',`${req.user.name} has logged a symptom that needs clinical contact.`,info,key+':coach')
+  for(const a of await User.find({role:{$in:['admin','superadmin']}}))await alert(a.id,'journal.redflag','Urgent care follow-up required',`${req.user.name} has logged a symptom that needs clinical contact. ${m.coach?'Make sure her coach follows up.':'No coach is assigned to her yet, so contact her directly.'} Health details stay restricted.`,info,key+':'+a.id)
+ }
  res.json({entry:{...entry.toObject(),noteCipher:undefined},redFlag})
 })
 router.post('/me/journal/:id/acknowledge',...mother,async(req,res)=>{await Journal.updateOne({_id:id(req.params.id),mother:req.user.id},{$set:{acknowledgedAt:new Date()}});res.json({ok:true})})
@@ -265,7 +300,13 @@ router.post('/threads/:id/messages',...auth,requireWritableWorkspace,async(req,r
  emitUser(recipient,'message:new',{thread:t.id,id:msg.id})
  await (await import('./models.js')).Job.updateOne({key:'chat:'+msg.id},{$setOnInsert:{type:'chat',payload:{messageId:msg.id,recipient},dueAt:new Date(Date.now()+2*MIN)}},{upsert:true})
  const crisis=/\b(self[- ]?harm|suicid\w*|kill (myself|me)|end (my|this) life|want to die|don'?t want to (live|be here)|hurt myself|no reason to live|better off dead)\b/i.test(text)
- if(crisis){const clinicians=await Expert.find({safetyOnCall:true,'verification.status':'approved'}).distinct('user');const staff=await User.find({$or:[{role:{$in:['admin','superadmin']}},{_id:{$in:clinicians}}]});for(const u of staff)await alert(u.id,'chat.safety','Urgent message safety review','A message was flagged for a safety review.',{messageId:msg.id});await Message.updateOne({_id:msg.id},{$set:{reported:true}})}
+ if(crisis){
+  await Message.updateOne({_id:msg.id},{$set:{reported:true,safetyFlag:true}})
+  const clinicians=await Expert.find({safetyOnCall:true,'verification.status':'approved'}).distinct('user')
+  const staff=await User.find({$or:[{role:{$in:['admin','superadmin']}},{_id:{$in:clinicians},status:'active'},{role:'staff',status:'active',adminPermissions:{$in:['moderation.read','moderation.manage']}}]})
+  const people=await User.find({_id:{$in:[t.mother,t.expert]}}).select('name'),nameOf=uid=>people.find(p=>p.id===String(uid))?.name
+  for(const u of staff)await alert(u.id,'chat.safety','Urgent message safety review',`Chat between ${nameOf(t.mother)||'a mother'} and ${nameOf(t.expert)||'her expert'}: a message was flagged and needs a safety check now.`,{messageId:msg.id,threadId:t.id,private:true},`safety:${msg.id}:${u.id}`)
+ }
  res.status(201).json({id:msg.id,...(crisis?{safetyNotice:'If you are in danger or thinking of harming yourself, please call your local emergency number or Tele-MANAS at 14416 (India, free, 24x7) right now. Your care team has been alerted.'}:{})})
 })
 router.post('/messages/:id/report',...auth,requireWritableWorkspace,async(req,res)=>{const msg=await Message.findById(id(req.params.id));assert(msg,'Message not found.',404);const t=await Thread.findById(msg.thread);assert(t&&[String(t.mother),String(t.expert)].includes(req.user.id),'Access denied.',403);msg.reported=true;await msg.save();res.json({ok:true})})
@@ -284,12 +325,12 @@ router.get('/expert/earnings',...expertRead,async(req,res)=>{
  const e=await Expert.findOne({user:req.user.id}),bookings=await Booking.find({expert:req.user.id,status:'completed'}).sort({endAt:-1}),items=bookings.map(b=>({booking:b.id,date:b.endAt,...payoutFor(b,e.commissionPct),payableAfter:new Date(+b.endAt+48*HOUR),paid:!!b.payoutId}));const hosted=await Group.find({host:req.user.id,startAt:{$lt:new Date()}});for(const g of hosted){const end=new Date(+g.startAt+g.durationMin*MIN);if(+end>Date.now())continue;for(const reg of await GroupRegistration.find({group:g.id,status:'confirmed',amount:{$gt:0}})){const fee=Math.round(reg.amount*30)/100;items.push({booking:reg.id,date:end,gross:reg.amount,fee,net:Math.round((reg.amount-fee)*100)/100,payableAfter:new Date(+end+48*HOUR),paid:!!reg.payoutId,group:g.title})}}res.json({items,gross:items.reduce((s,x)=>s+x.gross,0),fee:items.reduce((s,x)=>s+x.fee,0),net:items.reduce((s,x)=>s+x.net,0),payouts:await Payout.find({expert:req.user.id}).sort({createdAt:-1})})
 })
 router.post('/bookings/:id/review',...mother,async(req,res)=>{
- const b=await ownBooking(req);assert(b.status==='completed'&&Date.now()-+b.endAt<=14*DAY,'Reviews are available for 14 days after a completed session.');assert(Number.isInteger(req.body.stars)&&req.body.stars>=1&&req.body.stars<=5,'Choose 1–5 stars.');await Review.create({booking:b.id,mother:req.user.id,expert:b.expert,stars:req.body.stars,text:clean(req.body.text).slice(0,2000)});const avg=await Review.aggregate([{$match:{expert:b.expert,status:'visible'}},{$group:{_id:null,rating:{$avg:'$stars'},count:{$sum:1}}}]);await Expert.updateOne({user:b.expert},{$set:{rating:avg[0]?.rating||0,reviewCount:avg[0]?.count||0}});res.json({ok:true})
+ const b=await ownBooking(req);assert(b.status==='completed'&&Date.now()-+b.endAt<=14*DAY,'Reviews are available for 14 days after a completed session.');assert(Number.isInteger(req.body.stars)&&req.body.stars>=1&&req.body.stars<=5,'Choose 1–5 stars.');await Review.create({booking:b.id,mother:req.user.id,expert:b.expert,stars:req.body.stars,text:clean(req.body.text).slice(0,2000)});await recalculateRating(b.expert);res.json({ok:true})
 })
 router.get('/expert/reviews',...expertRead,async(req,res)=>list(res,Review,{expert:req.user.id},req,{path:'mother',select:'name'},isReadOnlyExpert(req.user)?'stars text mother reply':undefined))
 router.post('/reviews/:id/reply',...expert,async(req,res)=>{assert(clean(req.body.text),'Enter a reply.');const r=await Review.findOneAndUpdate({_id:id(req.params.id),expert:req.user.id,reply:{$in:[null,'']}},{$set:{reply:clean(req.body.text).slice(0,2000)}},{new:true});assert(r,'Review already replied to or not found.',409);res.json({review:r})})
 router.post('/reviews/:id/report',...auth,requireWritableWorkspace,async(req,res)=>{assert(clean(req.body.reason),'Give a report reason.');await Review.updateOne({_id:id(req.params.id)},{$set:{reportReason:clean(req.body.reason).slice(0,500)}});res.json({ok:true})})
-router.get('/groups',async(req,res)=>res.json({items:await Group.find({status:'live',startAt:{$gt:new Date()}}).select('-registrations').populate('host','name')}))
+router.get('/groups',async(req,res)=>res.json({items:await Group.find({status:'live',startAt:{$gt:new Date()},host:{$in:await activeExpertIds()}}).select('-registrations').populate('host','name')}))
 router.get('/expert/groups',...expertRead,async(req,res)=>{
  if(!isReadOnlyExpert(req.user))return list(res,Group,{host:req.user.id},req)
  return list(res,Group,{host:req.user.id},req,null,'title startAt status capacity registrations',
@@ -300,7 +341,13 @@ router.get('/me/library',...mother,async(req,res)=>{const m=await motherFor(req.
 router.put('/me/library',...mother,async(req,res)=>{const m=await motherFor(req.user);if(Array.isArray(req.body.bookmarks))m.bookmarks=req.body.bookmarks.slice(0,100).map(x=>clean(x).slice(0,500));if(Array.isArray(req.body.groups))m.groups=req.body.groups.slice(0,30).map(x=>clean(x).slice(0,80));await m.save();res.json({profile:m})})
 router.get('/care/templates',...expert,async(req,res)=>res.json({items:await CareTemplate.find()}))
 // Administrator routes expose operational metadata, never medical summaries or journals.
-router.get('/admin/care/experts',...admin,async(req,res)=>list(res,Expert,req.query.includeDrafts==='true'?{}:{'verification.status':{$ne:'draft'}},req,[{path:'user',select:'name email status'},{path:'verification.reviewedBy',select:'name email'}],undefined,profile=>({...profile.toObject(),completion:profileCompletion(profile)})))
+router.get('/admin/care/experts',...admin,async(req,res)=>{
+ const tabs={pending:['pending'],approved:['approved'],changes:['more_info','rejected']}
+ const filter=tabs[req.query.group]?{'verification.status':{$in:tabs[req.query.group]}}:req.query.includeDrafts==='true'?{}:{'verification.status':{$ne:'draft'}}
+ const p=page(req),rows=await Expert.find(filter).sort({createdAt:-1}).skip((p.page-1)*p.limit).limit(p.limit).populate([{path:'user',select:'name email status'},{path:'verification.reviewedBy',select:'name email'}])
+ const counts=Object.fromEntries(await Promise.all(Object.entries(tabs).map(async([key,states])=>[key,await Expert.countDocuments({'verification.status':{$in:states}})])))
+ res.json({items:rows.map(profile=>({...profile.toObject(),completion:profileCompletion(profile)})),...p,total:await Expert.countDocuments(filter),counts})
+})
 router.patch('/admin/experts/:id/verification',...admin,async(req,res)=>{
  const e=await Expert.findById(id(req.params.id));assert(e,'Expert not found.',404)
  const b=req.body,before=e.verification.toObject()
@@ -329,7 +376,7 @@ router.patch('/admin/experts/:id/verification',...admin,async(req,res)=>{
  if(['rejected','more_info'].includes(b.status))assert(clean(b.reason).length>=3,'Add a reason so the expert knows what to do next.')
  const checks=legacyChecks?b.checks:(e.verification.checks||[false])
  const reviewedAt=new Date(),reason=clean(b.reason),reviewHistory=[...(e.verification.reviewHistory||[]),{status:b.status,reason,reviewedBy:req.user.id,reviewedAt,reviewAttested:attested,documentStatuses:(e.verification.documents||[]).map(doc=>({kind:doc.kind,status:doc.status,documentId:doc.documentId}))}].slice(-50)
- e.verification={...e.verification.toObject(),status:b.status,autoPaused:false,checks,reviewAttested:attested,reviewedBy:req.user.id,reviewedAt,reason,reviewHistory,expiresAt:b.expiresAt||undefined}
+ e.verification={...e.verification.toObject(),status:b.status,autoPaused:false,checks,reviewAttested:attested,reviewedBy:req.user.id,reviewedAt,reason,reviewHistory,expiresAt:b.expiresAt||undefined,...(b.introCallDone===true?{introCallAt:e.verification.introCallAt||reviewedAt}:{})}
  e.accepting=false
  if(req.user.role==='superadmin'&&b.commissionPct!==undefined){assert([15,20].includes(Number(b.commissionPct)),'Commission must be 15 or 20%.');e.commissionPct=Number(b.commissionPct)}
  if(req.user.role==='superadmin')e.isCoach=b.isCoach===true
@@ -343,11 +390,32 @@ router.patch('/admin/experts/:id/verification',...admin,async(req,res)=>{
  })
  await audit(req,'expert.verification',e.id,before,{status:b.status,reviewAttested:attested,documentCount:e.verification.documents?.length||0},b.reason)
  await alert(e.user,'expert.verification','Expert application updated',b.status==='approved'?'Your application is approved. Complete your profile, services, and availability to start accepting bookings.':clean(b.reason)||'Your application is under review.')
- res.json({profile:e})
+ let affected=[]
+ if(b.status!=='approved'){
+  affected=await upcomingFor(e.user)
+  if(b.status==='rejected'&&affected.length)await notifySessions(affected,(await User.findById(e.user))?.name,false)
+ }
+ res.json({profile:e,affected:affected.map(sessionSummary)})
+})
+router.patch('/admin/experts/:id/settings',...admin,async(req,res)=>{
+ const e=await Expert.findById(id(req.params.id));assert(e,'Expert not found.',404)
+ const b=req.body,set={}
+ if(b.commissionPct!==undefined||b.isCoach!==undefined)assert(req.user.role==='superadmin','Only a superadmin can change commission or coach status.',403)
+ if(b.commissionPct!==undefined){assert([15,20].includes(Number(b.commissionPct)),'Commission must be 15 or 20%.');set.commissionPct=Number(b.commissionPct)}
+ if(b.isCoach!==undefined)set.isCoach=b.isCoach===true
+ if(b.safetyOnCall!==undefined){assert(b.safetyOnCall!==true||e.verification.status==='approved','Only approved experts can be on call for safety alerts.');set.safetyOnCall=b.safetyOnCall===true}
+ if(b.introCallDone!==undefined)set['verification.introCallAt']=b.introCallDone===true?e.verification.introCallAt||new Date():null
+ assert(Object.keys(set).length,'Nothing to change.')
+ const before={commissionPct:e.commissionPct,isCoach:e.isCoach,safetyOnCall:e.safetyOnCall,introCallAt:e.verification.introCallAt}
+ await Expert.updateOne({_id:e.id},{$set:set});await audit(req,'expert.settings',e.id,before,set,clean(b.reason)||'Account settings updated')
+ res.json({ok:true})
 })
 router.get('/admin/care/bookings',...admin,async(req,res)=>{
- const p=page(req),filter=req.query.status?{status:req.query.status}:{},items=await Booking.find(filter).populate([{path:'mother',select:'name email'},{path:'expert',select:'name'},{path:'service',select:'title'}]).select('-request.noteCipher -notes +intakeCipher').sort({createdAt:-1}).skip((p.page-1)*p.limit).limit(p.limit)
- res.json({items:items.map(b=>{const value=b.toObject();delete value.intakeCipher;if(value.meeting)delete value.meeting.url;return value}),...p,total:await Booking.countDocuments(filter)})
+ const active=await activeExpertIds(),activeSet=new Set(active.map(String)),live=[...OPEN,...ASKING]
+ const unavailable={status:{$in:live},expert:{$exists:true,$nin:active},$or:[{endAt:{$gt:new Date()}},{endAt:null}]}
+ const show=req.query.show==='unavailable'?{filter:unavailable,sort:{startAt:1}}:req.query.show==='unfinished'?bookingView('unfinished'):{filter:{},sort:{createdAt:-1}}
+ const p=page(req),filter={...(req.query.status?{status:req.query.status}:{}),$and:[show.filter]},items=await Booking.find(filter).populate([{path:'mother',select:'name email'},{path:'expert',select:'name'},{path:'service',select:'title'}]).select('-request.noteCipher -notes +intakeCipher').sort(show.sort).skip((p.page-1)*p.limit).limit(p.limit)
+ res.json({items:items.map(b=>{const value=b.toObject();delete value.intakeCipher;if(value.meeting)delete value.meeting.url;value.expertUnavailable=Boolean(b.expert)&&live.includes(b.status)&&(!b.endAt||+b.endAt>Date.now())&&!activeSet.has(String(b.expert._id||b.expert));return value}),...p,total:await Booking.countDocuments(filter)})
 })
 router.post('/admin/bookings',...admin,async(req,res)=>{
  const customer=await User.findOne({_id:id(req.body.customerId),role:{$in:['user','mother']},status:'active'});assert(customer,'Choose an active customer account.',404)
@@ -395,20 +463,72 @@ router.get('/admin/care/customers',...admin,async(req,res)=>{
  const p=page(req),items=await User.find(filter).select('name email role status').sort({name:1}).skip((p.page-1)*p.limit).limit(p.limit)
  res.json({items,...p,total:await User.countDocuments(filter)})
 })
-router.get('/admin/care/users',...admin,async(req,res)=>list(res,User,{role:{$nin:['admin','superadmin','staff']}},req,null,'name email role status createdAt'))
-router.patch('/admin/users/:id/status',...admin,async(req,res)=>{const u=await User.findById(id(req.params.id));assert(u&&u.id!==req.user.id,'Cannot change your own status.');assert(!['admin','superadmin','staff'].includes(u.role)||req.user.role==='superadmin','Only superadmin can manage administrative accounts.',403);assert(['active','suspended'].includes(req.body.status)&&clean(req.body.reason).length>=3,'A status and reason are required.');const before=u.status;u.status=req.body.status;u.tokenVersion++;await u.save();await audit(req,'user.status',u.id,before,u.status,req.body.reason);res.json({user:safeUser(u)})})
+router.get('/admin/care/users',...admin,async(req,res)=>{
+ const filter={role:{$nin:['admin','superadmin','staff']}},term=clean(req.query.q).slice(0,80)
+ if(term){const match=new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),'i');filter.$or=[{name:match},{email:match}]}
+ await list(res,User,filter,req,null,'name email role status createdAt')
+})
+router.patch('/admin/users/:id/status',...admin,async(req,res)=>{const u=await User.findById(id(req.params.id));assert(u&&u.id!==req.user.id,'Cannot change your own status.');assert(!['admin','superadmin','staff'].includes(u.role)||req.user.role==='superadmin','Only superadmin can manage administrative accounts.',403);assert(['active','suspended'].includes(req.body.status)&&clean(req.body.reason).length>=3,'A status and reason are required.');const before=u.status
+ if(req.body.status==='suspended'){if(before!=='suspended')u.statusBeforeSuspension=before;u.status='suspended'}
+ else{
+  // Reactivating never approves anyone: an expert returns to the state their review allows.
+  if(u.role==='expert')u.status=(await Expert.exists({user:u.id,'verification.status':'approved'}))?'active':'pending'
+  else u.status=u.statusBeforeSuspension||'active'
+  u.statusBeforeSuspension=undefined
+ }
+ u.tokenVersion++;await u.save();await audit(req,'user.status',u.id,before,u.status,req.body.reason)
+ let affected=[]
+ if(u.role==='expert'){
+  affected=await upcomingFor(u.id)
+  if(u.status==='suspended'&&before!=='suspended')await notifySessions(affected,u.name,false)
+  else if(before==='suspended'&&u.status==='active')await notifySessions(affected,u.name,true)
+ }
+ res.json({user:safeUser(u),affected:u.status==='active'?[]:affected.map(sessionSummary)})
+})
 router.get('/admin/care/payments',...admin,async(req,res)=>list(res,Booking,{'payment.orderId':{$exists:true}},req,[{path:'mother expert',select:'name'}],'-request.noteCipher -notes -meeting.url'))
 router.get('/admin/care/inquiries',...admin,async(req,res)=>list(res,Inquiry,{},req))
 router.patch('/admin/care/inquiries/:id',...admin,async(req,res)=>{assert(['new','in_progress','resolved'].includes(req.body.status),'Invalid status.');await Inquiry.updateOne({_id:id(req.params.id)},{$set:{status:req.body.status}});await audit(req,'inquiry.status',req.params.id,null,req.body.status,'Status updated');res.json({ok:true})})
-router.get('/admin/care/moderation',...admin,async(req,res)=>res.json({reviews:await Review.find({reportReason:{$exists:true,$ne:''}}).populate('mother expert','name'),messages:await Message.find({reported:true}).select('_id thread sender createdAt')}))
-router.get('/admin/reported-messages/:id',...admin,async(req,res)=>{const msg=await Message.findOne({_id:id(req.params.id),reported:true}).select('+bodyCipher');assert(msg,'Reported message not found.',404);await audit(req,'reported_message.read',msg.id,null,null,'Reported content review');res.json({message:{...msg.toObject(),body:decrypt(msg.bodyCipher,''),bodyCipher:undefined}})})
-router.patch('/admin/reviews/:id',...admin,async(req,res)=>{assert(['visible','removed'].includes(req.body.status)&&clean(req.body.reason),'Choose a moderation decision and reason.');const review=await Review.findByIdAndUpdate(id(req.params.id),{$set:{status:req.body.status},$unset:{reportReason:1}},{new:true});assert(review,'Review not found.',404);await audit(req,'review.moderate',review.id,null,req.body.status,req.body.reason);await alert(review.mother,'review.moderated','Review moderation update',clean(req.body.reason));res.json({ok:true})})
+router.get('/admin/care/moderation',...admin,async(req,res)=>{
+ const reviews=await Review.find({reportReason:{$exists:true,$ne:''}}).populate('mother expert','name')
+ const messages=await Message.find({reported:true}).select('_id thread sender createdAt safetyFlag').sort({safetyFlag:-1,createdAt:-1}).limit(100)
+ const threads=await Thread.find({_id:{$in:messages.map(m=>m.thread)}}).populate('mother expert','name')
+ res.json({reviews,messages:messages.map(m=>{const t=threads.find(x=>x.id===String(m.thread));return {...m.toObject(),motherName:t?.mother?.name,expertName:t?.expert?.name}})})
+})
+router.get('/admin/reported-messages/:id',...admin,async(req,res)=>{const msg=await Message.findOne({_id:id(req.params.id),reported:true}).select('+bodyCipher');assert(msg,'Reported message not found.',404);await audit(req,'reported_message.read',msg.id,null,null,'Reported content review')
+ const t=await Thread.findById(msg.thread),[mother,expert,record]=await Promise.all([User.findById(t?.mother).select('name email notificationPhone'),User.findById(t?.expert).select('name email notificationPhone'),Mother.findOne({user:t?.mother}).select('notificationPhone')])
+ const contact=(u,phone)=>u?{name:u.name,email:u.email,phone:phone||u.notificationPhone||''}:null
+ res.json({message:{...msg.toObject(),body:decrypt(msg.bodyCipher,''),bodyCipher:undefined},sentBy:String(msg.sender)===String(t?.mother)?'mother':'expert',mother:contact(mother,record?.notificationPhone),expert:contact(expert)})
+})
+router.patch('/admin/reported-messages/:id',...admin,async(req,res)=>{
+ assert(clean(req.body.reason).length>=3,'Add a short note about what was done.')
+ const msg=await Message.findOneAndUpdate({_id:id(req.params.id),reported:true},{$set:{reported:false,reportResolvedAt:new Date(),reportResolvedBy:req.user.id}},{new:true})
+ assert(msg,'Reported message not found.',404);await audit(req,'reported_message.resolved',msg.id,null,'resolved',req.body.reason);res.json({ok:true})
+})
+router.patch('/admin/reviews/:id',...admin,async(req,res)=>{assert(['visible','removed'].includes(req.body.status)&&clean(req.body.reason),'Choose a moderation decision and reason.');const review=await Review.findByIdAndUpdate(id(req.params.id),{$set:{status:req.body.status},$unset:{reportReason:1}},{new:true});assert(review,'Review not found.',404);await recalculateRating(review.expert);await audit(req,'review.moderate',review.id,null,req.body.status,req.body.reason);await alert(review.mother,'review.moderated','Review moderation update',clean(req.body.reason));res.json({ok:true})})
 router.get('/admin/care/settings',...admin,async(req,res)=>res.json({items:await Settings.find(),templates:await CareTemplate.find(),plans,redFlags}))
 router.get('/admin/care/groups',...admin,async(req,res)=>list(res,Group,{},req,{path:'host',select:'name'}))
 router.patch('/admin/care/groups/:id',...admin,async(req,res)=>{assert(['live','rejected'].includes(req.body.status),'Choose live or rejected.');await transaction(async session=>{const g=await Group.findById(id(req.params.id)).session(session);assert(g,'Group not found.',404);await Expert.updateOne({user:g.host},{$inc:{lockVersion:1}},{session});if(req.body.status==='live'){const end=new Date(+g.startAt+g.durationMin*MIN);assert(!await Booking.exists({expert:g.host,status:{$in:['confirmed','in_progress','held']},startAt:{$lt:end},endAt:{$gt:g.startAt}}).session(session),'Group overlaps an individual booking.',409);assert(!await Group.exists({_id:{$ne:g._id},host:g.host,status:'live',startAt:{$lt:end},$expr:{$gt:[{$add:['$startAt',{$multiply:['$durationMin',MIN]}]},g.startAt]}}).session(session),'Group overlaps another group.',409)}g.status=req.body.status;await g.save({session})});await audit(req,'group.review',req.params.id,null,req.body.status,req.body.reason||'Group review');res.json({ok:true})})
 router.get('/admin/care/payouts',...admin,async(req,res)=>list(res,Payout,{},req,{path:'expert',select:'name email'}))
 router.post('/admin/payouts/:id/mark-paid',...admin,requireRole('superadmin'),async(req,res)=>{assert(clean(req.body.utr).length>=5,'Enter the bank transfer UTR.');const p=await Payout.findOneAndUpdate({_id:id(req.params.id),status:'pending'},{$set:{status:'paid',utr:clean(req.body.utr)}},{new:true});assert(p,'Pending payout not found.',404);await audit(req,'payout.paid',p.id,null,{utr:p.utr},'Bank transfer recorded');await alert(p.expert,'payout.paid','Payout sent','Your earnings statement has been updated.');res.json({payout:p})})
-router.get('/admin/care/audit',...admin,async(req,res)=>list(res,AuditLog,{},req))
+async function auditTargets(rows){
+ const ids=[...new Set(rows.map(r=>String(r.resourceId)).filter(x=>/^[a-f0-9]{24}$/i.test(x)))],within={_id:{$in:ids}}
+ const [users,experts,bookings,groups,reviews,inquiries]=await Promise.all([
+  User.find(within).select('name'),Expert.find(within).select('user').populate('user','name'),Booking.find(within).select('name startAt expert').populate('expert','name'),
+  Group.find(within).select('title'),Review.find(within).select('mother expert').populate('mother expert','name'),Inquiry.find(within).select('name'),
+ ])
+ const labels=new Map()
+ for(const u of users)labels.set(u.id,u.name)
+ for(const e of experts)labels.set(e.id,'Expert: '+(e.user?.name||'unknown'))
+ for(const b of bookings)labels.set(b.id,`Session: ${b.name||'mother'} with ${b.expert?.name||'expert'}${b.startAt?', '+istDate(b.startAt):''}`)
+ for(const g of groups)labels.set(g.id,'Group session: '+g.title)
+ for(const r of reviews)labels.set(r.id,`Review of ${r.expert?.name||'an expert'} by ${r.mother?.name||'a mother'}`)
+ for(const i of inquiries)labels.set(i.id,'Inquiry from '+i.name)
+ return labels
+}
+router.get('/admin/care/audit',...admin,async(req,res)=>{
+ const p=page(req),rows=await AuditLog.find().sort({createdAt:-1}).skip((p.page-1)*p.limit).limit(p.limit),labels=await auditTargets(rows)
+ res.json({items:rows.map(r=>({...r.toObject(),target:labels.get(String(r.resourceId))||''})),...p,total:await AuditLog.countDocuments()})
+})
 // Replace legacy admin metadata reads to prevent accidental exposure of customer profile/context.
 router.get('/admin/users',...admin,async(req,res)=>list(res,User,{role:{$in:['mother','user']}},req,null,'name email role status emailVerified createdAt'))
 router.get('/admin/users/:id',...admin,async(req,res)=>{const item=await User.findById(id(req.params.id)).select('name email role status emailVerified createdAt');assert(item,'User not found.',404);res.json({item})})

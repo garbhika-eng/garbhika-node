@@ -22,6 +22,7 @@ import contentRoutes from './routes/content.routes.js'
 import customerRoutes from './routes/customer.routes.js'
 import expertPhotoRoutes from './care/expert-photo.js'
 import adminRoutes from './routes/admin.routes.js'
+import { requireAuth } from './middleware/auth.js'
 import { errorHandler, notFound } from './middleware/error.js'
 import { ensureBody, requestId } from './middleware/requestId.js'
 
@@ -56,7 +57,10 @@ export function createApp() {
   app.use(cors({ origin: origins, credentials: true }))
   app.post('/api/webhooks/razorpay',express.raw({type:'application/json',limit:'1mb'}),paymentWebhook)
   app.post('/api/webhooks/video',express.raw({type:'application/json',limit:'1mb'}),videoWebhook)
-  app.use(express.json({ limit: '15mb' }))
+  // Files are the only large requests: accept them on the upload routes alone, and only after sign-in.
+  app.post(['/api/care/documents', '/api/expert/profile/verification-image', '/api/expert/profile/photo'],
+    requireAuth, express.json({ limit: '15mb' }))
+  app.use(express.json({ limit: '1mb' }))
   app.use(ensureBody)
   app.use(morgan(process.env.NODE_ENV === 'production' ? ':id :remote-addr :method :safe-url :status :res[content-length] - :response-time ms' : 'dev'))
   // Keep liveness/readiness probes independent of public API rate limits.
@@ -100,10 +104,13 @@ export function createApp() {
   app.get('/api/experts/:id/slots', strict(
     stagingLoadLimit('GARBHIKA_LOAD_SLOTS_LIMIT', 300, 12000), 15 * 60 * 1000
   ))
+  // Every signed-in page load renews the session, so renewal has its own quota and never uses up sign-in attempts.
+  app.post('/api/auth/refresh', strict(stagingLoadLimit('GARBHIKA_LOAD_REFRESH_LIMIT', 300, 6000), 15 * 60 * 1000))
   app.use('/api/auth', rateLimit({
     windowMs: 15 * 60 * 1000,
     limit: stagingLoadLimit('GARBHIKA_LOAD_AUTH_LIMIT', 30, 500),
-    skip: req => req.method === 'GET' && ['/me', '/google/config'].includes(req.path)
+    skip: req => (req.method === 'GET' && ['/me', '/google/config'].includes(req.path)) ||
+      (req.method === 'POST' && ['/refresh', '/logout'].includes(req.path))
   }), authRoutes)
   app.post('/api/expert/profile/photo', strict(20))
   app.use('/api', expertPhotoRoutes)

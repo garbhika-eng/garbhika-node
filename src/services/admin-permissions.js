@@ -56,7 +56,7 @@ export function permissionForAdminRequest(method, path) {
 
   if (careRoute === '/care/experts') return 'experts.read'
   if (/^\/admin\/experts\/[^/]+\/photo\/?$/.test(route)) return verb === 'GET' || verb === 'HEAD' ? 'experts.read' : 'experts.review'
-  if (/^\/admin\/experts\/[^/]+\/(?:verification|documents)(?:\/|$)/.test(route)) return 'experts.review'
+  if (/^\/admin\/experts\/[^/]+\/(?:verification|documents|settings)(?:\/|$)/.test(route)) return 'experts.review'
   if (/^\/experts\/[^/]+\/(?:verification|documents)(?:\/|$)/.test(route)) return 'experts.review'
 
   if(careRoute==='/care/customers' && ['GET','HEAD'].includes(verb)) return 'bookings.customer_lookup'

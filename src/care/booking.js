@@ -10,7 +10,7 @@ export { transaction } from './transactions.js'
 import { emitUser } from './realtime.js'
 import Booking from '../models/Booking.js'
 import User from '../models/User.js'
-import { Availability, Expert, Mother, Service, Thread, Notification, Job, Group, Settings } from './models.js'
+import { Availability, Expert, Mother, Service, Thread, Notification, Job, Group, Settings, Review } from './models.js'
 import { assert } from '../utils/validation.js'
 import { DAY,HOUR,MIN,istDate,activeStates,validDate,cancellationPolicy } from './policy.js'
 import { encrypt } from './security.js'
@@ -21,10 +21,12 @@ export async function lockParticipants(expertId, motherId, session) {
   assert((await Mother.updateOne({user:motherId},{$inc:{bookingLockVersion:1}},{session})).matchedCount,'Mother profile unavailable.',409)
   assert(await User.exists({_id:motherId,status:'active'}).session(session),'Mother account is unavailable.',409)
 }
+export const activeExpertIds=()=>User.find({role:'expert',status:'active'}).distinct('_id')
+export async function findCoach() {return Expert.findOne({'verification.status':'approved',isCoach:true,user:{$in:await activeExpertIds()}}).sort({createdAt:1})}
 export async function motherFor(user) {
   let m=await Mother.findOne({user:user.id})
   if(!m) {
-    const coach=await Expert.findOne({'verification.status':'approved',isCoach:true}).sort({createdAt:1})
+    const coach=await findCoach()
     try{m=await Mother.create({user:user.id,coach:coach?.user,stage:user.profile?.stage==='Pregnant'?'pregnant':user.profile?.stage==='Postpartum'?'postpartum':'ttc',dueDate:user.profile?.dueDate||undefined,language:user.profile?.language||'English',interests:user.profile?.services||[]})}catch(e){if(e.code!==11000)throw e;m=await Mother.findOne({user:user.id})}
   }
   return m
@@ -236,7 +238,6 @@ export async function createBooking(user,input,{welcome=false,createdBy=null}={}
       await booking.save()
     }catch(e){await Booking.updateOne({_id:booking.id},{$set:{status:'expired'}});throw e}
   }
-  if(booking.mode==='request')await Thread.updateOne({mother:booking.mother,expert:booking.expert},{$max:{closesAt:new Date(Date.now()+30*DAY)}},{upsert:true})
   if(booking.status==='confirmed')await onConfirmed(booking)
   else await both(booking,'booking.requested',input.mode==='request'?'New session time request':'Complete payment to hold your session')
   return booking
@@ -252,14 +253,17 @@ export async function onConfirmed(b, { repeat = false } = {}) {
   else await both(b,'booking.confirmed','Session confirmed')
   for(const offset of [24*HOUR,15*MIN])if(+b.startAt-offset>Date.now())await Job.updateOne({key:`reminder:${b.id}:${offset}`},{$set:{type:'reminder',payload:{bookingId:b.id},dueAt:new Date(+b.startAt-offset)},$unset:{doneAt:1,lockedUntil:1,lastError:1},$setOnInsert:{attempts:0}},{upsert:true})
 }
-export async function confirmRequest(b,startAt) {
+export async function confirmRequest(b,startAt,{chosenByMother=false}={}) {
   const service=await Service.findById(b.service);assert(service,'Service unavailable.',409)
   const busy=await googleBusy(service.expert,bookingDay(startAt))
   const updated=await transaction(async session=>{
     await lockParticipants(service.expert,b.mother,session)
     const current=await Booking.findById(b.id).session(session);assert(['requested','proposed'].includes(current.status)&&+current.request.expiresAt>Date.now(),'Request expired or already resolved.',409)
+    // Once the expert proposes other times, only the mother can pick one, and only from that list.
+    if(chosenByMother)assert(current.status==='proposed'&&current.proposals.some(x=>+x===+new Date(startAt)),'Choose one of the proposed slots.',409)
+    else assert(current.status==='requested','You proposed other times, so the mother now chooses one of them.',409)
     const slot=await checkSlot(service,startAt,session,{motherId:b.mother,busy})
-    const local=slot.startAt;const localHour=new Date(+local+330*MIN).getUTCHours();const windowRange={morning:[8,12],afternoon:[12,16],evening:[16,20]}[current.request.window];assert(current.status==='proposed'||istDate(local)===current.request.date&&localHour>=windowRange[0]&&localHour<windowRange[1],'Accept a time on the requested date or propose alternatives.')
+    const local=slot.startAt;const localHour=new Date(+local+330*MIN).getUTCHours();const windowRange={morning:[8,12],afternoon:[12,16],evening:[16,20]}[current.request.window];assert(chosenByMother||istDate(local)===current.request.date&&localHour>=windowRange[0]&&localHour<windowRange[1],'Accept a time on the requested date or propose alternatives.')
     const credit = current.payment.kind === 'credit'
     if (credit) assert((await Mother.updateOne({user:b.mother,credits:{$gt:0}},{$inc:{credits:-1}},{session})).modifiedCount,'Mother has no remaining credits.',409)
     else if(current.payment.kind!=='bypass')assert(['authorized','captured','mock_authorized'].includes(current.payment.status),'Payment authorization has not arrived. Ask the mother to complete checkout.',409)
@@ -299,6 +303,8 @@ export async function confirmRequest(b,startAt) {
 export async function cancelBooking(b,by,reason) {
   assert(['held','requested','proposed','confirmed'].includes(b.status),'This booking can no longer be cancelled.',409)
   assert(String(reason||'').trim().length>=3,'A cancellation reason is required.')
+  // After the start time only an administrator can cancel.
+  assert(by==='admin'||!['held','confirmed'].includes(b.status)||!b.startAt||+b.startAt>Date.now(),'This session has already started, so it can no longer be cancelled.',409)
   const policy=cancellationPolicy(b,by)
   const current=await Booking.findOneAndUpdate({_id:b.id,status:b.status,'meeting.revision':b.meeting?.revision||{$exists:false}}, {...retireMeeting(b),$set:{...(b.meeting?.revision?{'meeting.state':'cancelled'}:{}),status:by==='admin'?'cancelled_by_admin':by==='expert'?'cancelled_by_expert':'cancelled_by_mother',cancel:{by,at:new Date(),reason:String(reason).slice(0,500)},'payment.refundFraction':policy.fraction,'payment.refundReason':reason,'payment.refundState':policy.fraction>0?'pending':'not_applicable'},$unset:{'meeting.url':1,'meeting.noticePending':1}},{new:true})
   assert(current,'Booking changed. Refresh and retry.',409)
@@ -319,4 +325,22 @@ export async function refundBooking(b,fraction) {
     await Booking.updateOne({_id:b.id},{$set:{'payment.refunded':true,'payment.refundState':'submitted','payment.refundedInr':b.payment.amount*fraction}})
   }else await Booking.updateOne({_id:b.id},{$set:{'payment.refundState':'not_captured'}})
   return Booking.findById(b.id)
+}
+export async function completeSession(filter) {
+  const booking=await Booking.findOneAndUpdate({...filter,status:{$in:['confirmed','in_progress']},endAt:{$lte:new Date()}},{$set:{status:'completed'}},{new:true})
+  if(booking)await both(booking,'session.completed','Session completed')
+  return booking
+}
+export const upcomingFor=expertId=>Booking.find({expert:expertId,status:{$in:['held','requested','proposed','confirmed','in_progress']},$or:[{endAt:{$gt:new Date()}},{endAt:null}]}).populate('mother','name').sort({startAt:1})
+// Tell mothers when their expert stops (or starts again) being able to run their sessions.
+export async function notifySessions(sessions,expertName,available) {
+  for(const b of sessions)await alert(b.mother?._id||b.mother,available?'session.expert_available':'session.expert_unavailable',
+    available?'Your session is going ahead':'Your expert is currently unavailable',
+    available?`${expertName} is available again. Your session goes ahead as planned.`:`${expertName} is currently unavailable. Our team will contact you to move or cancel your session.`,
+    {bookingId:b.id})
+}
+export const sessionSummary=b=>({_id:b.id,motherName:b.mother?.name||b.name,startAt:b.startAt||null,status:b.status})
+export async function recalculateRating(expertId) {
+  const [avg]=await Review.aggregate([{$match:{expert:expertId,status:'visible'}},{$group:{_id:null,rating:{$avg:'$stars'},count:{$sum:1}}}])
+  await Expert.updateOne({user:expertId},{$set:{rating:avg?.rating||0,reviewCount:avg?.count||0}})
 }

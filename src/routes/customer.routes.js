@@ -3,6 +3,7 @@ import bcrypt from 'bcryptjs'
 import { requireAuth } from '../middleware/auth.js'
 import Booking from '../models/Booking.js'
 import User from '../models/User.js'
+import { Expert } from '../care/models.js'
 import { assert, clean, passwordOk, safeUser } from '../utils/validation.js'
 import { validateProfile } from '../utils/profile.js'
 import { isValidId } from '../utils/ids.js'
@@ -29,6 +30,13 @@ router.patch('/', async (req, res) => {
     name.length >= 2 && name.length <= 80,
     'Name must be between 2 and 80 characters.',
   )
+  if (req.user.role === 'expert' && name !== req.user.name) {
+    assert(
+      !(await Expert.exists({ user: req.user.id, 'verification.status': 'approved' })),
+      'Your name was checked against your documents, so it cannot be changed here. Email experts@garbhika.com to change it.',
+      403,
+    )
+  }
   req.user.name = name
   await req.user.save()
   res.json({ user: safeUser(req.user) })

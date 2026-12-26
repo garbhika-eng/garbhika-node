@@ -39,7 +39,7 @@ export async function deliver(job) {
    }
   }
   const dashboardUrl=user.role==='expert'?`${clientUrl()}/expert`:`${clientUrl()}/dashboard/sessions`
-  const sent=await sendMail({to:user.email,subject:'Garbhika: '+n.title,text:`Hi ${user.name||''},\n\n${n.body}${details}\n\nOpen your Garbhika dashboard: ${dashboardUrl}`})
+  const sent=await sendMail({to:user.email,subject:'Garbhika: '+n.title,text:`Hi ${user.name||''},\n\n${n.payload?.private?'Sign in to your Garbhika dashboard to see the details.':n.body}${details}\n\nOpen your Garbhika dashboard: ${dashboardUrl}`})
   if(!sent)throw new Error('Email delivery is not configured')
  }
  if(job.type==='channels'){const n=await Notification.findById(job.payload.notification);if(n){const user=await User.findById(n.user);if(user&&user.status!=='deleted')await sendOtherChannels(n,user)}}
@@ -56,9 +56,9 @@ export async function tickJobs() {
  const now=new Date()
  await reconcileMeetingJobs(now)
  const staff=await User.find({role:{$in:['admin','superadmin']},status:'active'}).select('_id')
- for(const b of await Booking.find({status:{$in:['requested','proposed']},'request.expiresAt':{$gt:now,$lte:new Date(Date.now()+4*HOUR)}}).limit(100)){await alert(b.expert,'request.expiring','Request expires soon','Respond within four hours.',{bookingId:b.id},'request-expiry:'+b.id);for(const a of staff)await alert(a.id,'request.expiring','Session request needs attention','An expert request is approaching expiry.',{bookingId:b.id},'request-expiry:'+b.id+':'+a.id)}
+ for(const b of await Booking.find({status:{$in:['requested','proposed']},'request.expiresAt':{$gt:now,$lte:new Date(Date.now()+4*HOUR)}}).limit(100)){const stamp=b.id+':'+(+b.request.expiresAt),mine=b.status==='proposed';await alert(mine?b.mother:b.expert,'request.expiring','Request expires soon',mine?'Choose one of the proposed times within four hours.':'Respond within four hours.',{bookingId:b.id},'request-expiry:'+stamp);for(const a of staff)await alert(a.id,'request.expiring','Session request needs attention','An expert request is approaching expiry.',{bookingId:b.id},'request-expiry:'+stamp+':'+a.id)}
  // Backfill coach assignment for mothers who joined before a coach was approved.
- const coach=await Expert.findOne({isCoach:true,'verification.status':'approved',accepting:true})
+ const coach=await Expert.findOne({isCoach:true,'verification.status':'approved',accepting:true,user:{$in:await User.find({role:'expert',status:'active'}).distinct('_id')}})
  if(coach)for(const m of await Mother.find({coach:null}).limit(100)){m.coach=coach.user;await m.save();await Thread.updateOne({mother:m.user,expert:coach.user},{$max:{closesAt:new Date(Date.now()+365*DAY)}},{upsert:true})}
  for(let i=0;i<25;i++){
   const job=await Job.findOneAndUpdate({doneAt:null,dueAt:{$lte:now},$or:[{lockedUntil:null},{lockedUntil:{$lt:now}}],$and:[{$or:[{attempts:{$lt:10}},{type:{$in:['meet','meet-delete','document-delete']}}]}]},{$set:{lockedUntil:new Date(Date.now()+MIN)},$inc:{attempts:1}},{new:true,sort:{dueAt:1}})

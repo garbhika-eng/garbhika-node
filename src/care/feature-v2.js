@@ -27,6 +27,11 @@ router.post('/expert/profile/credentials',...expert,async(req,res)=>{
  if(e.verification.status==='pending'&&e.verification.submittedAt)e.verification.status='draft'
  e.markModified('verification.documents');await e.save()
  await audit(req,'credential.submitted',e.id,{documentCount:before.documents?.length||0},{kind:fields.kind,documentId},'Document submitted for verification')
+ // A renewal from an approved expert has no application to carry it into the review queue, so tell the reviewers.
+ if(e.verification.status==='approved'){
+  const reviewers=await User.find({status:'active',$or:[{role:{$in:['admin','superadmin']}},{role:'staff',adminPermissions:'experts.review'}]})
+  for(const a of reviewers)await alert(a.id,'credential.submitted','Credential renewal to review',`${req.user.name} uploaded a new ${fields.kind.replaceAll('_',' ')} document.`,{expertId:e.id},'credential:'+documentId+':'+a.id)
+ }
  res.status(201).json({profile:e})
 })
 router.patch('/admin/experts/:id/documents/:documentId',...admin,async(req,res)=>{

@@ -94,26 +94,45 @@ router.get('/expert/google/connect', requireAuth, requireRole('expert'), async (
   res.json({ url: 'https://accounts.google.com/o/oauth2/v2/auth?' + query })
 })
 
+const calendarPage = query => (process.env.CLIENT_URL || 'http://localhost:5173').split(',')[0] + '/expert/calendar?calendar=' + query
+
+// Google sends the expert's own browser here, so every outcome returns to the calendar page with a short reason code.
 router.get('/expert/google/callback', async (req, res) => {
+  try {
+    await connectCalendar(req)
+    res.redirect(calendarPage('connected'))
+  } catch (error) {
+    console.warn('Google Calendar connection failed:', error.message)
+    res.redirect(calendarPage('error&reason=' + (req.query.error ? 'denied' : error.reason || 'failed')))
+  }
+})
+
+const because = (reason, run) => {
+  try { return run() } catch (error) { error.reason = reason; throw error }
+}
+
+async function connectCalendar(req) {
   let state
-  try { state = jwt.verify(req.query.state, process.env.JWT_SECRET) } catch { assert(false, 'Calendar connection expired.', 401) }
-  assert(state.purpose === 'google-calendar', 'Invalid OAuth state.', 401)
+  because('expired', () => {
+    try { state = jwt.verify(req.query.state, process.env.JWT_SECRET) } catch { assert(false, 'Calendar connection expired.', 401) }
+    assert(state.purpose === 'google-calendar', 'Invalid OAuth state.', 401)
+  })
   const user = await User.findById(state.sub)
   assert(user && user.role === 'expert' && user.status === 'active' && user.tokenVersion === state.version,
     'Expert session changed. Start again.', 403)
-  assert(typeof req.query.code === 'string', 'Calendar access was not granted.')
+  because('denied', () => assert(typeof req.query.code === 'string', 'Calendar access was not granted.'))
   const data = await token({ grant_type: 'authorization_code', code: req.query.code, redirect_uri: process.env.GOOGLE_REDIRECT_URI })
   assert(data.refresh_token, 'A refresh token is required. Reconnect and grant access.')
   const scopes = String(data.scope || '').split(' ')
-  assert(scopes.includes(calendarScope) && scopes.includes(eventScope), 'Grant both requested Google Calendar permissions.', 403)
+  because('permissions', () => assert(scopes.includes(calendarScope) && scopes.includes(eventScope), 'Grant both requested Google Calendar permissions.', 403))
   const calendar = await google('/calendars/primary', data.access_token)
-  assert(calendar.ok && calendar.data.id && calendar.data.conferenceProperties?.allowedConferenceSolutionTypes?.includes('hangoutsMeet'),
-    'Connect a primary Google Calendar that supports Google Meet.', 409)
+  because('meet', () => assert(calendar.ok && calendar.data.id && calendar.data.conferenceProperties?.allowedConferenceSolutionTypes?.includes('hangoutsMeet'),
+    'Connect a primary Google Calendar that supports Google Meet.', 409))
   await transaction(async session => {
     await Expert.updateOne({user:user.id},{$inc:{lockVersion:1}},{session})
     const previous=await Expert.findOne({user:user.id}).select('+googleCipher').session(session)
-    if(previous?.googleCipher && decrypt(previous.googleCipher)?.calendarId !== calendar.data.id)
-      assert(!await protectedCalendar(user.id).session(session),'Reconnect the same calendar while scheduled Garbhika sessions use it.',409)
+    if(previous?.googleCipher && decrypt(previous.googleCipher)?.calendarId !== calendar.data.id && await protectedCalendar(user.id).session(session))
+      throw Object.assign(new Error('Reconnect the same calendar while scheduled Garbhika sessions use it.'),{status:409,reason:'calendar'})
     await Expert.updateOne({ user: user.id }, { $set: { googleCipher: encrypt({
       calendarId: calendar.data.id, refreshToken: data.refresh_token, accessToken: data.access_token,
       expiresAt: Date.now() + data.expires_in * 1000,
@@ -125,8 +144,7 @@ router.get('/expert/google/callback', async (req, res) => {
   })
   await Job.updateMany({ key: { $in: revisions.map(revision => 'meet:' + revision) }, doneAt: null },
     { $min: { dueAt: new Date() } })
-  res.redirect((process.env.CLIENT_URL || 'http://localhost:5173').split(',')[0] + '/expert/calendar?calendar=connected')
-})
+}
 
 router.post('/expert/google/disconnect', requireAuth, requireRole('expert'), async (req, res) => {
   await transaction(async session => {
