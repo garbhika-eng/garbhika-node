@@ -1,3 +1,4 @@
+import {completeProfileQuery,profileCompletion,publicPhotoPath} from './profile-completion.js'
 import {bookingReadiness} from './bookability.js'
 import {hasMeetCalendar} from './google.js'
 import {scheduledOn,scheduleLabel} from './schedules.js'
@@ -130,7 +131,7 @@ router.get('/expert/attention',...expert,async(req,res)=>{
  res.json({items})
 })
 router.get('/experts', async (req, res) => {
-  const filter = { 'verification.status': 'approved' }
+  const filter = { 'verification.status': 'approved', ...completeProfileQuery() }
   if (req.query.service) filter.user = { $in: await Service.distinct('expert', { type: req.query.service, active: true }) }
   const requestedPage = Number(req.query.page)
   const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1
@@ -158,7 +159,7 @@ router.get('/experts', async (req, res) => {
   const to = req.query.date || istDate(new Date(Date.now() + 7 * DAY))
   const items = []
   for (const e of profiles) {
-    if (!e.user) continue
+    if (!e.user || !profileCompletion(e).complete) continue
     const key = String(e.user._id)
     const offered = servicesByExpert.get(key) || []
     const readiness = bookingReadiness(e, e.user, offered, availabilityByExpert.get(key), Date.now(), hasMeetCalendar(e))
@@ -177,7 +178,7 @@ router.get('/experts', async (req, res) => {
     }
     items.push({
       _id: e._id, user: { _id: e.user._id, name: e.user.name }, headline: e.headline, bio: e.bio,
-      city: e.city, languages: e.languages, yearsExp: e.yearsExp, photoUrl: e.photoUrl, rating: e.rating,
+      city: e.city, languages: e.languages, yearsExp: e.yearsExp, photoUrl: publicPhotoPath(e), rating: e.rating,
       reviewCount: e.reviewCount, isCoach: e.isCoach, accepting: e.accepting === true, serviceTypes: e.serviceTypes || [],
       services: offered, nextAvailable, bookable: readiness.listed, bookingModes: readiness.modes,
       unavailableReasons: readiness.checks.filter(check => !check.done).map(check => check.label),

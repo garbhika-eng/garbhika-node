@@ -20,6 +20,7 @@ import authRoutes from './routes/auth.routes.js'
 import publicRoutes from './routes/public.routes.js'
 import contentRoutes from './routes/content.routes.js'
 import customerRoutes from './routes/customer.routes.js'
+import expertPhotoRoutes from './care/expert-photo.js'
 import adminRoutes from './routes/admin.routes.js'
 import { errorHandler, notFound } from './middleware/error.js'
 import { ensureBody, requestId } from './middleware/requestId.js'
@@ -104,6 +105,8 @@ export function createApp() {
     limit: stagingLoadLimit('GARBHIKA_LOAD_AUTH_LIMIT', 30, 500),
     skip: req => req.method === 'GET' && ['/me', '/google/config'].includes(req.path)
   }), authRoutes)
+  app.post('/api/expert/profile/photo', strict(20))
+  app.use('/api', expertPhotoRoutes)
   app.use('/api',documentRoutes)
   app.use('/api',groupRoutes)
   app.use('/api',receiptRoutes)

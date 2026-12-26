@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { completeFields } from '../test/complete-profile.js'
 import { test } from 'node:test'
 import jwt from 'jsonwebtoken'
 import mongoose from 'mongoose'
@@ -34,7 +35,7 @@ test('overlapping transactional bookings, Google Meet retries, Garbhika emails, 
     await Mother.create({ user: user.id, consents: { terms: true, privacy: true }, credits: 2 })
   }
   await Expert.create({
-    user: expert.id, accepting: true, verification: { status: 'approved' },
+    ...completeFields(expert.id, { serviceTypes: ['nutrition'] }), accepting: true, verification: { status: 'approved' },
     googleCipher: encrypt({ calendarId: 'expert-calendar', refreshToken: 'test-refresh-token', accessToken: 'expired-token', expiresAt: Date.now() - 1000 }),
   })
   const service = await Service.create({ expert: expert.id, type: 'nutrition', title: 'Nutrition session', durationMin: 45, priceInr: 1200 })

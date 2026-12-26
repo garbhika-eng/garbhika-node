@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { completeFields } from '../test/complete-profile.js'
 import { test } from 'node:test'
 import mongoose from 'mongoose'
 import { MongoMemoryServer } from 'mongodb-memory-server'
@@ -27,7 +28,7 @@ test('the fast expert directory avoids Google lookups while live slots honor cal
   const services = []
   for (const [index, user] of users.entries()) {
     await Expert.create({
-      user: user.id, accepting: true, verification: { status: 'approved' },
+      ...completeFields(user.id, { serviceTypes: ['nutrition'] }), accepting: true, verification: { status: 'approved' },
       createdAt: new Date(Date.UTC(2025, 0, index + 1)),
       googleCipher: encrypt({ calendarId: 'calendar', accessToken: 'test-access-token', expiresAt: Date.now() + 3600000 }),
     })

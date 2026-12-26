@@ -1,4 +1,6 @@
 import {before,after,test} from 'node:test'
+import sharp from 'sharp'
+import { completeFields } from '../test/complete-profile.js'
 import assert from 'node:assert/strict'
 import request from 'supertest'
 import mongoose from 'mongoose'
@@ -23,7 +25,7 @@ before(async()=>{
  const make=(role,name)=>User.create({name,email:role+'@care.test',role,passwordHash:'unused',emailVerified:true,status:'active',profile:{completed:true}})
  mother=await make('mother','Test Mother');expert=await make('expert','Test Expert');admin=await make('admin','Test Admin');owner=await make('superadmin','Test Owner')
  await M.Mother.create({user:mother.id,consents:{terms:true,privacy:true,shareMedical:true},credits:4,plan:'village'})
- await M.Expert.create({user:expert.id,accepting:true,verification:{status:'approved'},isCoach:true,googleCipher:encrypt({calendarId:'test',accessToken:'test',expiresAt:Date.now()+3600000})})
+ await M.Expert.create({...completeFields(expert.id,{serviceTypes:['nutrition']}),accepting:true,verification:{status:'approved'},isCoach:true,googleCipher:encrypt({calendarId:'test',accessToken:'test',expiresAt:Date.now()+3600000})})
  service=await M.Service.create({expert:expert.id,type:'nutrition',title:'Nutrition session',durationMin:45,priceInr:1200})
  await M.Availability.create({expert:expert.id,weekly:Array.from({length:7},(_,dow)=>({dow,start:'08:00',end:'20:00'})),minNoticeH:0})
  global.fetch=async (input,options)=>String(input).includes('/freeBusy')?Response.json({calendars:{primary:{busy:[]}}}):originalFetch(input,options)
@@ -143,7 +145,7 @@ test('document reminders are deduplicated at 30/7 days and expiry pauses new boo
 })
 
 test('expert application stays draft until all documents are submitted, then supports correction and approval',async()=>{
- const payload={name:'Application Expert',email:'application@care.test',password:'TestPass123!',headline:'Nutrition specialist',registration:'REG-123',city:'Noida',yearsExp:3,languages:['Hindi'],serviceTypes:['nutrition'],acceptTerms:true}
+ const payload={name:'Application Expert',email:'application@care.test',password:'TestPass123!',headline:'Nutrition specialist',registration:'REG-123',city:'Noida',bio:'Supports families with everyday nutrition.',yearsExp:3,languages:['Hindi'],serviceTypes:['nutrition'],acceptTerms:true}
  const created=await request(app).post('/api/expert/apply').send(payload);assert.equal(created.status,201,JSON.stringify(created.body))
  const user=await User.findOne({email:payload.email}),profile=await M.Expert.findOne({user:user.id})
  assert.equal(profile.verification.status,'draft')
@@ -161,6 +163,11 @@ test('expert application stays draft until all documents are submitted, then sup
   const data={documentId:ids[kind],kind,...(kind==='service_qualification'?{serviceType:'nutrition',expiresOn:'2032-12-31'}:{})}
   assert.equal((await as(user,'post','/expert/profile/credentials').send(data)).status,201)
  }
+ // Every document is in place, but the expert's own photo is still required.
+ const noPhoto=await submit();assert.equal(noPhoto.status,422,JSON.stringify(noPhoto.body));assert.deepEqual(noPhoto.body.missing.map(x=>x.key),['photo'])
+ await User.updateOne({_id:user.id},{$set:{emailVerified:true}})
+ const portrait=await sharp({create:{width:640,height:640,channels:3,background:'#7a3b5d'}}).jpeg().toBuffer()
+ const uploaded=await as(user,'post','/expert/profile/photo').send({base64:portrait.toString('base64'),mime:'image/jpeg',name:'me.jpg',confirmOwnPhoto:true});assert.equal(uploaded.status,201,JSON.stringify(uploaded.body))
  assert.equal((await submit()).status,200)
  assert.equal((await as(admin,'get','/admin/care/experts')).body.items.some(x=>x._id===profile.id),true)
  await submit();assert.equal(await M.Notification.countDocuments({user:admin.id,type:'expert.applied','payload.expertId':profile.id}),1)
@@ -207,14 +214,14 @@ test('concurrent last-seat group registrations do not overbook',async()=>{
 })
 test('suspended expert cannot be reactivated by approval',async()=>{
  const u=await User.create({name:'Suspended expert',email:'suspended@care.test',role:'expert',status:'suspended',passwordHash:'unused'})
- const p=await M.Expert.create({user:u.id,verification:{status:'pending'}})
+ const p=await M.Expert.create({...completeFields(u.id),verification:{status:'pending'}})
  const result=await as(admin,'patch','/admin/experts/'+p.id+'/verification').send({status:'approved',reviewAttested:true})
  assert.equal(result.status,200,JSON.stringify(result.body))
  assert.equal((await User.findById(u.id)).status,'suspended')
 })
 test('one mother cannot book overlapping appointments across experts',async()=>{
  const newExpert=await User.create({name:'Second expert',email:'other-expert@care.test',role:'expert',status:'active',emailVerified:true,passwordHash:'unused'})
- await M.Expert.create({user:newExpert.id,accepting:true,verification:{status:'approved'},googleCipher:encrypt({calendarId:'test-2',accessToken:'test',expiresAt:Date.now()+3600000})})
+ await M.Expert.create({...completeFields(newExpert.id),accepting:true,verification:{status:'approved'},googleCipher:encrypt({calendarId:'test-2',accessToken:'test',expiresAt:Date.now()+3600000})})
  await M.Availability.create({expert:newExpert.id,weekly:Array.from({length:7},(_,dow)=>({dow,start:'08:00',end:'20:00'})),minNoticeH:0})
  const otherService=await M.Service.create({expert:newExpert.id,type:'nutrition',title:'Other session',durationMin:45,priceInr:1000})
  const at=date+'T17:00:00+05:30'

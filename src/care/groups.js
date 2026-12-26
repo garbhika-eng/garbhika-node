@@ -1,6 +1,7 @@
 import { requireMotherBookingProfile } from './mother-profile.js'
 import { Router } from 'express'
-import { Group,GroupRegistration,Mother } from './models.js'
+import { Expert,Group,GroupRegistration,Mother } from './models.js'
+import { profileCompletion } from './profile-completion.js'
 import User from '../models/User.js'
 import { requireAuth,requireRole } from '../middleware/auth.js'
 import { assert } from '../utils/validation.js'
@@ -31,6 +32,8 @@ router.post('/groups/:id/register',requireAuth,requireRole('mother'),async(req,r
   assert((await Mother.updateOne({user:req.user.id},{$inc:{bookingLockVersion:1}},{session})).matchedCount,'Mother profile unavailable.',409)
   assert(await User.exists({_id:req.user.id,status:'active'}).session(session),'Account is unavailable.',409)
   const g=await Group.findOne({_id:req.params.id,status:'live',startAt:{$gt:new Date()}}).session(session||null);assert(g,'Session not found.',404)
+  const host=await Expert.findOne({user:g.host}).session(session||null)
+  assert(!host||profileCompletion(host).complete,'This session is not open for new registrations yet.',409)
   const exists=await GroupRegistration.findOne({group:g.id,mother:req.user.id}).session(session)
   assert(!exists||['expired','refunded'].includes(exists.status)||exists.status==='held'&&+exists.holdUntil<Date.now(),'Already registered or payment is pending.',409)
   const held=await GroupRegistration.countDocuments({group:g.id,status:'held',holdUntil:{$gt:new Date()}}).session(session)

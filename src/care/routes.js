@@ -1,3 +1,5 @@
+import {profileCompletion,assertCompleteProfile,incompleteProfileError} from './profile-completion.js'
+import {resolveUser} from '../middleware/auth.js'
 import { newMeeting, retireMeeting } from './booking-meet.js'
 import { googleBusy, hasMeetCalendar } from './google.js'
 import { slotWriteError } from './booking-slots.js'
@@ -30,6 +32,7 @@ import { sharedHealth,notesFor,healthAccess } from './health.js'
 const router=Router()
 const auth=[requireAuth],mother=[requireAuth,requireRole('mother')],expert=[requireAuth,requireRole('expert')],admin=[requireAuth,requireAdminAccess]
 const expertRead=[requireAuth,requireExpertWorkspaceRead]
+const wholeYears=v=>(typeof v==='number'||typeof v==='string'&&v.trim()!=='')&&Number.isInteger(Number(v))&&Number(v)>=0&&Number(v)<=80
 const id=(value)=>{assert(mongoose.isValidObjectId(value),'Invalid identifier.');return value}
 const page=req=>({page:Math.max(1,Number(req.query.page)||1),limit:Math.max(1,Math.min(100,Number(req.query.limit)||25))})
 async function list(res,model,filter,req,populate,select,project){const p=page(req),q=model.find(filter).sort({createdAt:-1}).skip((p.page-1)*p.limit).limit(p.limit);if(populate)q.populate(populate);if(select)q.select(select);const rows=await q;res.json({items:project?rows.map(project):rows,...p,total:await model.countDocuments(filter)})}
@@ -37,12 +40,17 @@ async function audit(req,action,target,before,after,reason){await AuditLog.creat
 async function ownBooking(req){const b=await Booking.findById(id(req.params.id));assert(b,'Booking not found.',404);assert(String(b.mother||b.user)===req.user.id||String(b.expert)===req.user.id||isAdmin(req.user),'Booking not found.',404);return b}
 async function expertClient(req,motherId){assert(await Booking.exists({expert:req.user.id,mother:id(motherId),status:{$in:['confirmed','in_progress','completed']}}),'No eligible booking with this client.',403)}
 router.get('/care/config',async(_req,res)=>{await loadCarePolicy();return res.json({plans,services,redFlags,mockPayments:paymentMock(),videoConfigured:!!process.env.DAILY_API_KEY,keyId:process.env.RAZORPAY_KEY_ID,timezone:'Asia/Kolkata'})})
-router.get('/experts/:id/slots',async(req,res)=>res.json({items:await slotsFor(id(req.params.id),id(req.query.serviceId),req.query.from,req.query.to)}))
+router.get('/experts/:id/slots',async(req,res)=>{
+ const expertId=id(req.params.id),serviceId=id(req.query.serviceId),viewer=await resolveUser(req)
+ const existingClient=!!viewer&&!!await Booking.exists({mother:viewer.id,expert:expertId,service:serviceId,status:'confirmed',rescheduled:{$ne:true},startAt:{$gt:new Date()}})
+ res.json({items:await slotsFor(expertId,serviceId,req.query.from,req.query.to,{existingClient})})
+})
 router.post('/expert/apply',async(req,res)=>{
  const b=req.body;assert(clean(b.name).length>=2&&validEmail(b.email)&&passwordOk(b.password),'Enter a valid name, email and password (8–72 bytes).')
  assert(b.acceptTerms===true,'Accept the expert terms and privacy policy.')
  assert(clean(b.headline)&&clean(b.city)&&Array.isArray(b.languages)&&b.languages.some(x=>clean(x)),'Professional role, city and languages are required.')
- assert(clean(b.registration).length>=3&&Number.isInteger(Number(b.yearsExp))&&Number(b.yearsExp)>=0,'Registration and experience are required.')
+ assert(clean(b.registration).length>=3&&wholeYears(b.yearsExp),'Registration and experience are required.')
+ assert(clean(b.bio)&&clean(b.bio).length<=2000,'Add a professional biography of up to 2,000 characters.')
  assert(Array.isArray(b.serviceTypes)&&b.serviceTypes.length>0&&b.serviceTypes.length<=expertServiceTypes.length&&b.serviceTypes.every(type=>expertServiceTypes.includes(type)),'Select one or more valid services you are qualified to provide.')
  const email=clean(b.email).toLowerCase()
  const existing=await User.findOne({email}).select('+passwordHash')
@@ -165,14 +173,36 @@ router.get('/expert/profile/booking-readiness',...expert,async(req,res)=>{
  const availability=await Availability.findOne({expert:req.user.id})
  res.set('Cache-Control','no-store').json(bookingReadiness(profile,req.user,services,availability,Date.now(),hasMeetCalendar(profile)))
 })
-router.get('/expert/profile',...expert,async(req,res)=>res.set('Cache-Control','no-store').json({profile:await Expert.findOne({user:req.user.id}),services:await Service.find({expert:req.user.id})}))
+router.get('/expert/profile',...expert,async(req,res)=>{
+ const profile=await Expert.findOne({user:req.user.id})
+ res.set('Cache-Control','no-store').json({profile,services:await Service.find({expert:req.user.id}),completion:profileCompletion(profile)})
+})
 router.put('/expert/profile',...expert,async(req,res)=>{
  const e=await Expert.findOne({user:req.user.id});assert(e,'Profile not found.',404)
- for(const k of ['headline','bio','city','photoUrl'])if(req.body[k]!==undefined)e[k]=clean(req.body[k]).slice(0,k==='bio'?2000:500)
- if(req.body.languages)e.languages=req.body.languages.slice(0,10).map(clean)
- if(req.body.accepting!==undefined){assert(e.verification.status==='approved'&&!credentialBlock(e),'Approval and valid credentials are required.');e.accepting=req.body.accepting===true}
- if(req.body.documents)assert(false,'Use the per-document credential submission endpoint.')
- await e.save();res.json({profile:e})
+ const b=req.body,approved=e.verification.status==='approved'
+ const before=new Set(profileCompletion(e).missing.map(item=>item.key))
+ // photoUrl is deliberately not accepted: a photo only counts when uploaded to /expert/profile/photo.
+ for(const k of ['headline','bio','city'])if(b[k]!==undefined)e[k]=clean(b[k]).slice(0,k==='bio'?2000:500)
+ if(b.languages!==undefined){assert(Array.isArray(b.languages),'Provide your languages as a list.');e.languages=b.languages.slice(0,10).map(clean).filter(Boolean)}
+ // Verified details are locked after approval; a legacy profile may still fill a blank one.
+ if(b.registration!==undefined&&clean(b.registration)!==(e.registration||'')){assert(!approved||!e.registration,'Contact support to change a verified registration number.',403);e.registration=clean(b.registration).slice(0,120)}
+ if(b.yearsExp!==undefined){assert(b.yearsExp===''||wholeYears(b.yearsExp),'Enter whole years of experience.');e.yearsExp=b.yearsExp===''?undefined:Number(b.yearsExp)}
+ if(b.serviceTypes!==undefined){
+  assert(Array.isArray(b.serviceTypes)&&b.serviceTypes.every(type=>expertServiceTypes.includes(type)),'Select valid services.')
+  const next=[...new Set(b.serviceTypes)]
+  if(next.join()!==[...e.serviceTypes].join()){assert(!approved||!e.serviceTypes.length,'Contact support to change your approved services.',403);e.serviceTypes=next}
+ }
+ if(approved){
+  const removed=profileCompletion(e).missing.filter(item=>!before.has(item.key))
+  if(removed.length)throw incompleteProfileError({missing:removed},'These are required on your public profile')
+ }
+ if(b.accepting!==undefined){
+  assert(approved&&!credentialBlock(e),'Approval and valid credentials are required.')
+  if(b.accepting===true)assertCompleteProfile(e,'Complete your profile before accepting bookings')
+  e.accepting=b.accepting===true
+ }
+ if(b.documents)assert(false,'Use the per-document credential submission endpoint.')
+ await e.save();res.json({profile:e,completion:profileCompletion(e)})
 })
 router.post('/expert/services',...expert,async(req,res)=>{
  const e=await Expert.findOne({user:req.user.id});assert(e.verification.status==='approved','Expert approval required.',403)
@@ -270,7 +300,7 @@ router.get('/me/library',...mother,async(req,res)=>{const m=await motherFor(req.
 router.put('/me/library',...mother,async(req,res)=>{const m=await motherFor(req.user);if(Array.isArray(req.body.bookmarks))m.bookmarks=req.body.bookmarks.slice(0,100).map(x=>clean(x).slice(0,500));if(Array.isArray(req.body.groups))m.groups=req.body.groups.slice(0,30).map(x=>clean(x).slice(0,80));await m.save();res.json({profile:m})})
 router.get('/care/templates',...expert,async(req,res)=>res.json({items:await CareTemplate.find()}))
 // Administrator routes expose operational metadata, never medical summaries or journals.
-router.get('/admin/care/experts',...admin,async(req,res)=>list(res,Expert,req.query.includeDrafts==='true'?{}:{'verification.status':{$ne:'draft'}},req,[{path:'user',select:'name email status'},{path:'verification.reviewedBy',select:'name email'}]))
+router.get('/admin/care/experts',...admin,async(req,res)=>list(res,Expert,req.query.includeDrafts==='true'?{}:{'verification.status':{$ne:'draft'}},req,[{path:'user',select:'name email status'},{path:'verification.reviewedBy',select:'name email'}],undefined,profile=>({...profile.toObject(),completion:profileCompletion(profile)})))
 router.patch('/admin/experts/:id/verification',...admin,async(req,res)=>{
  const e=await Expert.findById(id(req.params.id));assert(e,'Expert not found.',404)
  const b=req.body,before=e.verification.toObject()
@@ -281,6 +311,7 @@ router.patch('/admin/experts/:id/verification',...admin,async(req,res)=>{
  if(b.status!=='pending')assert(attested,'Confirm that you reviewed all documents and verified the expert details before submitting a verdict.')
  if(b.status==='approved'){
   assert(e.verification.status!=='draft','The expert must submit the completed application first.')
+  assertCompleteProfile(e,'This profile cannot be approved until the expert adds')
   assert(attested,'Confirm that you reviewed all documents and verified the expert details before approval.')
   if([2,3].includes(e.verification.documentPolicyVersion)){
    const checklist=applicationChecklist(e)

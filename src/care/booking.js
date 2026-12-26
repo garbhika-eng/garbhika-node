@@ -1,3 +1,4 @@
+import { profileCompletion } from './profile-completion.js'
 import { newMeeting, queueMeeting, retireMeeting } from './booking-meet.js'
 import { reservedMinutes, slotWriteError } from './booking-slots.js'
 import { requireMotherBookingProfile } from './mother-profile.js'
@@ -52,6 +53,8 @@ async function availableExpert(expertId, now, session, reschedule = false) {
   const expert = await Expert.findOne({ user: expertId, ...(!reschedule ? { accepting: true } : {}),
     'verification.status': 'approved' }, null, session ? { session } : {}).select('+googleCipher')
   assert(expert && !credentialBlock(expert, now), 'Expert is unavailable.', 409)
+  // Existing appointments can still be moved; only new ones need a complete profile.
+  assert(reschedule || profileCompletion(expert).complete, 'This expert is completing their profile and is not taking new appointments yet.', 409)
   assert(hasMeetCalendar(expert), 'Expert must connect Google Calendar before appointments can be booked.', 409)
   assert(await User.exists({ _id: expertId, status: 'active' }).session(session || null), 'Expert account is unavailable.', 409)
   return expert
@@ -106,7 +109,7 @@ export async function checkSlot(service, start, session, { ignoreId, now = Date.
 
 // Build a read-only availability view for the requested range. Final reservation
 // still uses checkSlot and the unique index, so a stale list cannot double-book.
-export async function slotsFor(expertId, serviceId, from, to, { limit = Infinity, forRequest = false } = {}) {
+export async function slotsFor(expertId, serviceId, from, to, { limit = Infinity, forRequest = false, existingClient = false } = {}) {
   const service = await Service.findOne({ _id: serviceId, expert: expertId, active: true })
   assert(service, 'Service not found.', 404)
   assert(validDate(from) && validDate(to) && to >= from && +new Date(to) - +new Date(from) <= 31 * DAY,
@@ -115,7 +118,7 @@ export async function slotsFor(expertId, serviceId, from, to, { limit = Infinity
   if (!a || (forRequest ? !a.allowRequests : !a.allowInstant) || limit <= 0) return []
 
   const now = Date.now()
-  try { await availableExpert(expertId, now) } catch (error) {
+  try { await availableExpert(expertId, now, undefined, existingClient) } catch (error) {
     if (error.status === 409) return []
     throw error
   }
@@ -169,7 +172,7 @@ export async function createBooking(user,input,{welcome=false,createdBy=null}={}
   assert(['credit','paid'].includes(input.paymentKind)||welcome&&input.paymentKind==='welcome','Choose credit or paid booking.')
   const paymentBypassed=input.paymentKind==='paid'&&!(process.env.RAZORPAY_KEY_ID&&process.env.RAZORPAY_KEY_SECRET)
   if(welcome)assert(input.mode==='instant'&&service.type==='guidance'&&String(service.expert)===String(m.coach),'The free welcome call must be with your assigned coach.')
-  const expert=await Expert.findOne({user:service.expert,accepting:true,'verification.status':'approved'});assert(expert&&!credentialBlock(expert),'Expert is not bookable.',409)
+  const expert=await Expert.findOne({user:service.expert,accepting:true,'verification.status':'approved'});assert(expert&&!credentialBlock(expert)&&profileCompletion(expert).complete,'Expert is not bookable.',409)
   const a=await availabilityFor(service.expert);assert(input.mode==='instant'?a.allowInstant:a.allowRequests,'This booking mode is disabled.')
   if(input.mode==='request')assert(validDate(input.date)&&input.date>=istDate()&&+new Date(input.date)<=Date.now()+a.windowDays*DAY&&['morning','afternoon','evening'].includes(input.window),'Choose a valid request date and window.')
   if(input.paymentKind==='credit')assert(m.credits>0,'No membership credits are available.')

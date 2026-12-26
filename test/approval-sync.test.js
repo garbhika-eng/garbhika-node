@@ -9,12 +9,15 @@ import { createApp } from '../src/app.js'
 import User from '../src/models/User.js'
 import AuditLog from '../src/models/AuditLog.js'
 import { Expert, Service, Availability, Notification, Job } from '../src/care/models.js'
-const profile=()=>({verification:{status:'approved',documentPolicyVersion:2,documents:['identity','degree','registration','insurance'].map(kind=>({kind,status:'verified',expiresOn:'2099-12-31'}))},accepting:true})
-const service={title:'Prenatal consultation',active:true,durationMin:45,priceInr:1200}
+import {completeFields} from './complete-profile.js'
+const profile=()=>({...completeFields('100000000000000000000009'),verification:{status:'approved',documentPolicyVersion:2,documents:['identity','degree','registration','insurance'].map(kind=>({kind,status:'verified',expiresOn:'2099-12-31'}))},accepting:true})
+const service={title:'Prenatal consultation',type:'guidance',active:true,durationMin:45,priceInr:1200}
 const hours={weekly:[{dow:1,start:'09:00',end:'17:00'}],allowInstant:true,allowRequests:true}
 test('booking readiness checks credentials, approval, account, services, hours, modes and accepting',()=>{
  const ready=(p=profile(),u={status:'active'},ss=[service],a=hours)=>bookingReadiness(p,u,ss,a,Date.now(),true)
  assert.equal(ready().listed,true)
+ assert.equal(ready({...profile(),photo:undefined}).listed,false)
+ assert.equal(ready({...profile(),bio:'  '}).listed,false)
  for(const status of ['draft','pending','rejected','more_info']){const p=profile();p.verification.status=status;assert.equal(ready(p).listed,false)}
  for(const status of ['pending','suspended'])assert.equal(ready(profile(),{status}).listed,false)
  assert.equal(ready(profile(),{status:'active'},[]).listed,false)
@@ -30,7 +33,7 @@ test('approval reaches expert existing session; customer visibility follows serv
  process.env.JWT_SECRET='approval-sync-test-key-at-least-32-characters'
  const admin={id:'100000000000000000000001',role:'admin',status:'active',tokenVersion:0}
  const expert={id:'100000000000000000000002',_id:'100000000000000000000002',name:'Test Expert',email:'expert@example.test',role:'expert',status:'pending',emailVerified:false,tokenVersion:0,profile:{}}
- const e={...profile(),googleCipher:encrypt({calendarId:'test'}),id:'200000000000000000000001',_id:'200000000000000000000001',user:expert.id,headline:'Prenatal expert',bank:{account:'private'},registration:'private'}
+ const e={...profile(),...completeFields(expert.id),googleCipher:encrypt({calendarId:'test'}),id:'200000000000000000000001',_id:'200000000000000000000001',bank:{account:'private'},registration:'private'}
  e.verification.status='pending';e.verification.checks=[false,false,false,false,false]
  e.markModified=()=>{};e.verification.toObject=function(){return {...this}};e.toObject=()=>({...e});e.save=async()=>e
  let services=[]
@@ -64,7 +67,8 @@ test('approval reaches expert existing session; customer visibility follows serv
  services=[{...service,_id:'300000000000000000000001',expert:expert.id}];e.accepting=true // approval pauses bookings until the expert switches them on
  ready=await get('/expert/profile/booking-readiness');assert.equal(ready.body.listed,true)
  const directory=await request(app).get('/api/experts');assert.equal(directory.body.items.length,1)
- assert.equal(directory.body.items[0].bank,undefined);assert.equal(directory.body.items[0].registration,undefined)
+ assert.equal(directory.body.items[0].bank,undefined);assert.equal(directory.body.items[0].photoUrl,'/api/experts/photos/'+'4'.repeat(24))
+ assert.equal(directory.body.items[0].registration,undefined)
  assert.deepEqual(directory.body.items[0].bookingModes,{instant:false,request:true})
  e.accepting=false;{const d=(await request(app).get('/api/experts')).body.items;assert.equal(d.length,1);assert.equal(d[0].bookable,false)}
 })

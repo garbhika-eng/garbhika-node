@@ -4,6 +4,7 @@ import {portalForRole, portalForRequest, readRefreshCookie, refreshCookieName} f
 import {hasAdminPermission,permissionForAdminRequest} from '../src/services/admin-permissions.js'
 import {bookingReadiness} from '../src/care/bookability.js'
 import {processCredentialReminders} from '../src/care/credentials.js'
+import {completeFields} from './complete-profile.js'
 test('portal refresh cookies differ and origin determines privileged portal',()=>{
  const raw='a'.repeat(80), expert='b'.repeat(80)
  const req={headers:{cookie:refreshCookieName('mother')+'='+raw+'; '+refreshCookieName('expert')+'='+expert},get:key=>key==='origin'?'https://expert.garbhika.com':key==='x-garbhika-portal'?'mother':undefined}
@@ -19,8 +20,8 @@ test('booking staff get only the required customer lookup permission',()=>{
  assert.equal(hasAdminPermission(['users.read'],permissionForAdminRequest('GET','/admin/care/customers')),true)
 })
 test('expert readiness requires Meet connection',()=>{
- const profile={accepting:true,verification:{status:'approved'}}
- const user={status:'active'},service=[{active:true,title:'Guidance',durationMin:30,priceInr:1000}]
+ const profile={...completeFields('u1'),accepting:true,verification:{status:'approved'}}
+ const user={status:'active'},service=[{active:true,type:'guidance',title:'Guidance',durationMin:30,priceInr:1000}]
  const availability={weekly:[{start:'09:00',end:'17:00'}],allowInstant:true}
  assert.equal(bookingReadiness(profile,user,service,availability,Date.now(),false).listed,false)
  assert.equal(bookingReadiness(profile,user,service,availability,Date.now(),true).listed,true)

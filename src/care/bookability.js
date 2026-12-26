@@ -1,4 +1,5 @@
 import { credentialBlock } from './credentials.js'
+import { profileCompletion } from './profile-completion.js'
 
 // Shared by the expert setup panel and customer directory. Approval alone does
 // not promise a free slot: the slot API still checks notice, conflicts and limits.
@@ -6,6 +7,7 @@ export function bookingReadiness(profile, user, services = [], availability, now
   const approved = profile?.verification?.status === 'approved'
   const credentials = approved && !credentialBlock(profile, now)
   const active = user?.status === 'active'
+  const completion = profileCompletion(profile)
   const service = services.some(s => s.active && (!profile?.serviceTypes?.length || profile.serviceTypes.includes(s.type)) && s.title?.trim() &&
     s.durationMin >= 15 && s.durationMin <= 120 && s.priceInr >= 500 && s.priceInr <= 3000)
   const schedule = !!availability && ((availability.weekly || []).some(b => b.start < b.end) ||
@@ -13,6 +15,7 @@ export function bookingReadiness(profile, user, services = [], availability, now
   const modes = { instant: availability?.allowInstant === true, request: availability?.allowRequests === true }
   const checks = [
     { key: 'approval', label: 'Admin approval', done: approved, action: 'profile' },
+    { key: 'profile', label: 'Complete profile with your own photo', done: completion.complete, action: 'profile' },
     { key: 'account', label: 'Active expert account', done: active, action: 'refresh' },
     { key: 'credentials', label: 'Valid verified credentials', done: credentials, action: 'profile' },
     { key: 'service', label: 'At least one active service with a price and duration', done: service, action: 'services' },
@@ -21,5 +24,5 @@ export function bookingReadiness(profile, user, services = [], availability, now
     { key: 'google-calendar', label: 'Google Calendar with Meet connected', done: calendarReady, action: 'calendar' },
     { key: 'accepting', label: 'Accepting bookings switched on', done: profile?.accepting === true, action: 'services' },
   ]
-  return { approved, status: profile?.verification?.status || 'draft', listed: checks.every(c => c.done), modes, checks }
+  return { approved, status: profile?.verification?.status || 'draft', listed: checks.every(c => c.done), modes, checks, completion }
 }

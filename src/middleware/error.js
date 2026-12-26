@@ -27,5 +27,5 @@ export function errorHandler(error, req, res, _next) {
     })
   }
   const message = error.userMessage || 'We could not complete that request. Please check your information and try again.'
-  res.status(status).json({ message, requestId: req.id })
+  res.status(status).json({ message, requestId: req.id, ...(Array.isArray(error.missing) ? { missing: error.missing } : {}) })
 }

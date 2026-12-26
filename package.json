@@ -13,6 +13,7 @@
     "backup": "bash scripts/backup.sh",
     "test:integration": "node --test integration/*.mjs",
     "care:migrate": "node scripts/care-migrate.mjs",
+    "experts:incomplete": "node scripts/expert-profile-report.mjs",
     "test:care": "node --test test/care.test.js",
     "push:keys": "node -e \"console.log(require('web-push').generateVAPIDKeys())\"",
     "test:care:integration": "node --test integration/care.integration.mjs"
