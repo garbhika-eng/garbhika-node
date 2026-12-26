@@ -49,7 +49,7 @@ export function requireAdmin(req, res, next) {
 
 export const requireRole=(...roles)=>(req,res,next)=>{
  if(!(roles.includes(req.user?.role)||(roles.includes('mother')&&req.user?.role==='user')))return res.status(403).json({message:'This role cannot access this resource.'})
- if(req.user?.role==='expert'&&req.user.status!=='active'&&!req.path.startsWith('/expert/profile'))return res.status(403).json({message:'Expert approval is required before accessing this workspace.'})
+ if(req.user?.role==='expert'&&req.user.status!=='active'&&!req.path.startsWith('/expert/profile'))return res.status(403).json({message:'Your expert profile must be verified before you can open this workspace.'})
  next()
 }
 
@@ -65,7 +65,7 @@ export function requireExpertWorkspaceRead(req, res, next) {
 
 export function requireWritableWorkspace(req, res, next) {
   if (isReadOnlyExpert(req.user)) {
-    return res.status(403).json({ message: 'Workspace changes are available after expert approval.' })
+    return res.status(403).json({ message: 'You can make changes once your expert profile is verified.' })
   }
   next()
 }

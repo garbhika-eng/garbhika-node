@@ -3,7 +3,7 @@ import bcrypt from 'bcryptjs'
 import { requireAuth } from '../middleware/auth.js'
 import Booking from '../models/Booking.js'
 import User from '../models/User.js'
-import { Expert } from '../care/models.js'
+import { Expert, Mother } from '../care/models.js'
 import { assert, clean, passwordOk, safeUser } from '../utils/validation.js'
 import { validateProfile } from '../utils/profile.js'
 import { isValidId } from '../utils/ids.js'
@@ -36,6 +36,14 @@ router.patch('/', async (req, res) => {
       'Your name was checked against your documents, so it cannot be changed here. Email experts@garbhika.com to change it.',
       403,
     )
+  }
+  // The phone number is optional; only a request that sends it changes it.
+  if (req.body.phone !== undefined) {
+    const phone = String(req.body.phone).replace(/[\s()-]/g, '')
+    assert(!phone || /^\+[1-9]\d{7,14}$/.test(phone), 'Enter the phone number with its country code, for example +91 98765 43210.')
+    req.user.notificationPhone = phone
+    if (!phone) req.user.set('notificationChannels.whatsapp', false)
+    await Mother.updateOne({ user: req.user.id }, { $set: { notificationPhone: phone, ...(phone ? {} : { 'channels.whatsapp': false }) } })
   }
   req.user.name = name
   await req.user.save()

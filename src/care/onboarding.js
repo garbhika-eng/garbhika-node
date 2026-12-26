@@ -28,7 +28,7 @@ router.get('/expert/profile/application',...expert,async(req,res)=>{
 })
 router.post('/expert/profile/application/submit',...expert,async(req,res)=>{
  const profile=await Expert.findOne({user:req.user.id});assert(profile,'Expert profile not found.',404)
- assert(profile.verification.status!=='approved','Your application is already approved.',409)
+ assert(profile.verification.status!=='approved','Your profile is already verified.',409)
  assert(Array.isArray(profile.serviceTypes)&&profile.serviceTypes.some(type=>expertServiceTypes.includes(type)),'Select at least one service you are qualified to provide.')
  const checks=applicationChecklist(profile),missing=checks.filter(x=>!x.ready)
  assert(!missing.length,'Complete these documents before submitting: '+missing.map(x=>x.kind+' ('+x.status+')').join(', '))

@@ -14,7 +14,7 @@ export function bookingReadiness(profile, user, services = [], availability, now
     (availability.overrides || []).some(b => !b.closed && b.date >= new Date(now + 330 * 60000).toISOString().slice(0, 10) && b.start < b.end))
   const modes = { instant: availability?.allowInstant === true, request: availability?.allowRequests === true }
   const checks = [
-    { key: 'approval', label: 'Admin approval', done: approved, action: 'profile' },
+    { key: 'approval', label: 'Verified by Garbhika', done: approved, action: 'profile' },
     { key: 'profile', label: 'Complete profile with your own photo', done: completion.complete, action: 'profile' },
     { key: 'account', label: 'Active expert account', done: active, action: 'refresh' },
     { key: 'credentials', label: 'Valid verified credentials', done: credentials, action: 'profile' },

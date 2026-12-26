@@ -90,6 +90,11 @@ router.post('/admin/refund-requests/:id/decision',...admin,async(req,res)=>{
  if(req.body.status==='approved'){if(b.status==='confirmed'&&+new Date(b.startAt)>Date.now())await Booking.updateOne({_id:b.id,status:'confirmed'},{$set:{status:'cancelled_by_admin',cancel:{by:'admin',at:new Date(),reason:clean(req.body.reason)}}});await refundBooking(b,fraction);if(b.payoutId)await audit(req,'refund.after_payout',b.id,{payoutId:b.payoutId},{fraction},'Booking was already included in an expert payout; adjust manually.')}
  await alert(r.mother,'refund.decided','Refund request updated',clean(req.body.reason));res.json({ok:true})
 })
+// Every verified expert, then how many of them visitors can actually see and book.
+async function verifiedExpertCounts(active){
+ const verified={'verification.status':'approved',user:{$in:active}},listed={...verified,...completeProfileQuery()}
+ return {experts:await Expert.countDocuments(verified),expertsOnWebsite:await Expert.countDocuments(listed),expertsAccepting:await Expert.countDocuments({...listed,accepting:true})}
+}
 router.get('/admin/care/overview',...admin,async(req,res)=>{
  const rows=await Booking.find({mother:{$exists:true}}).populate('service','title').select('status mode payment service').lean()
  const paid=rows.filter(b=>b.payment?.captured&&b.payment.kind==='paid'),requests=rows.filter(b=>b.mode==='request')
@@ -107,7 +112,7 @@ router.get('/admin/care/overview',...admin,async(req,res)=>{
   unfinishedSessions:await Booking.countDocuments({status:{$in:['confirmed','in_progress']},endAt:{$ne:null,$lte:new Date()}}),
  }
  const payoutRows=await Payout.find().select('gross fee');const netRevenue=payoutRows.reduce((s,p)=>s+p.fee,0)
- res.json({mothers:await User.countDocuments({role:{$in:['user','mother']},status:'active'}),experts:await Expert.countDocuments({'verification.status':'approved',accepting:true}),sessions:rows.filter(b=>!dead.includes(b.status)).length,gmv,refundsInr,netRevenue,byService,confirmRate:requests.length?Math.round(requests.filter(b=>['confirmed','in_progress','completed'].includes(b.status)).length/requests.length*100):0,noShowRate:terminal.length?Math.round(terminal.filter(b=>b.status.startsWith('no_show')).length/terminal.length*100):0,pendingExperts:await Expert.countDocuments({'verification.status':'pending'}),pendingRequests:requests.filter(b=>['requested','proposed'].includes(b.status)).length,refunds:await RefundRequest.countDocuments({status:'pending'}),...queue})
+ res.json({mothers:await User.countDocuments({role:{$in:['user','mother']},status:'active'}),...await verifiedExpertCounts(active),sessions:rows.filter(b=>!dead.includes(b.status)).length,gmv,refundsInr,netRevenue,byService,confirmRate:requests.length?Math.round(requests.filter(b=>['confirmed','in_progress','completed'].includes(b.status)).length/requests.length*100):0,noShowRate:terminal.length?Math.round(terminal.filter(b=>b.status.startsWith('no_show')).length/terminal.length*100):0,pendingExperts:await Expert.countDocuments({'verification.status':'pending'}),pendingRequests:requests.filter(b=>['requested','proposed'].includes(b.status)).length,refunds:await RefundRequest.countDocuments({status:'pending'}),...queue})
 })
 router.put('/admin/care/settings',...admin,requireRole('superadmin'),async(req,res)=>{
  const {key,value}=req.body

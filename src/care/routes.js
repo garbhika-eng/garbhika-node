@@ -6,6 +6,7 @@ import { slotWriteError } from './booking-slots.js'
 import {applicationChecklist} from './onboarding.js'
 import {scheduledOn,scheduleLabel} from './schedules.js'
 import {bookingReadiness} from './bookability.js'
+import {hasAdminPermission} from '../services/admin-permissions.js'
 import {credentialBlock,requiredCredentials,applicationDocumentSpecs,matchesApplicationDocument,expertServiceTypes} from './credentials.js'
 import {loadCarePolicy} from './configuration.js'
 import { Router } from 'express'
@@ -211,14 +212,14 @@ router.put('/expert/profile',...expert,async(req,res)=>{
  if(b.serviceTypes!==undefined){
   assert(Array.isArray(b.serviceTypes)&&b.serviceTypes.every(type=>expertServiceTypes.includes(type)),'Select valid services.')
   const next=[...new Set(b.serviceTypes)]
-  if(next.join()!==[...e.serviceTypes].join()){assert(!approved||!e.serviceTypes.length,'Contact support to change your approved services.',403);e.serviceTypes=next}
+  if(next.join()!==[...e.serviceTypes].join()){assert(!approved||!e.serviceTypes.length,'Contact support to change your verified services.',403);e.serviceTypes=next}
  }
  if(approved){
   const removed=profileCompletion(e).missing.filter(item=>!before.has(item.key))
   if(removed.length)throw incompleteProfileError({missing:removed},'These are required on your public profile')
  }
  if(b.accepting!==undefined){
-  assert(approved&&!credentialBlock(e),'Approval and valid credentials are required.')
+  assert(approved&&!credentialBlock(e),'Verification and valid credentials are required.')
   if(b.accepting===true)assertCompleteProfile(e,'Complete your profile before accepting bookings')
   e.accepting=b.accepting===true
  }
@@ -226,8 +227,8 @@ router.put('/expert/profile',...expert,async(req,res)=>{
  await e.save();res.json({profile:e,completion:profileCompletion(e)})
 })
 router.post('/expert/services',...expert,async(req,res)=>{
- const e=await Expert.findOne({user:req.user.id});assert(e.verification.status==='approved','Expert approval required.',403)
- const b=req.body;assert(services.includes(b.type)&&(!e.serviceTypes?.length||e.serviceTypes.includes(b.type)),'You can offer only the services approved for your application.',403);assert(clean(b.title)&&Number.isInteger(Number(b.durationMin))&&b.durationMin>=15&&b.durationMin<=120&&b.priceInr>=500&&b.priceInr<=3000,'Service must have a title, duration 15–120 min and price ₹500–₹3,000.')
+ const e=await Expert.findOne({user:req.user.id});assert(e.verification.status==='approved','Only verified experts can do this.',403)
+ const b=req.body;assert(services.includes(b.type)&&(!e.serviceTypes?.length||e.serviceTypes.includes(b.type)),'You can offer only the services you were verified for.',403);assert(clean(b.title)&&Number.isInteger(Number(b.durationMin))&&b.durationMin>=15&&b.durationMin<=120&&b.priceInr>=500&&b.priceInr<=3000,'Service must have a title, duration 15–120 min and price ₹500–₹3,000.')
  const fields={type:b.type,title:clean(b.title),durationMin:Number(b.durationMin),priceInr:Number(b.priceInr),active:b.active!==false}
  const s=b.id?await Service.findOneAndUpdate({_id:id(b.id),expert:req.user.id},{$set:fields},{new:true,runValidators:true}):await Service.create({expert:req.user.id,...fields});assert(s,'Service not found.',404);res.json({service:s})
 })
@@ -358,11 +359,11 @@ router.patch('/admin/experts/:id/verification',...admin,async(req,res)=>{
  if(b.status!=='pending')assert(attested,'Confirm that you reviewed all documents and verified the expert details before submitting a verdict.')
  if(b.status==='approved'){
   assert(e.verification.status!=='draft','The expert must submit the completed application first.')
-  assertCompleteProfile(e,'This profile cannot be approved until the expert adds')
-  assert(attested,'Confirm that you reviewed all documents and verified the expert details before approval.')
+  assertCompleteProfile(e,'This profile cannot be verified until the expert adds')
+  assert(attested,'Confirm that you reviewed all documents and verified the expert details before marking the profile Verified.')
   if([2,3].includes(e.verification.documentPolicyVersion)){
    const checklist=applicationChecklist(e)
-   assert(checklist.every(x=>x.ready),'A required document is missing, rejected, or expired. Ask the expert to correct it before approval.')
+   assert(checklist.every(x=>x.ready),'A required document is missing, rejected, or expired. Ask the expert to correct it before verifying.')
    const documents=e.verification.documents||[]
    for(const spec of applicationDocumentSpecs(e)){
     const latest=documents.filter(doc=>matchesApplicationDocument(doc,spec)).at(-1)
@@ -389,7 +390,7 @@ router.patch('/admin/experts/:id/verification',...admin,async(req,res)=>{
    }
  })
  await audit(req,'expert.verification',e.id,before,{status:b.status,reviewAttested:attested,documentCount:e.verification.documents?.length||0},b.reason)
- await alert(e.user,'expert.verification','Expert application updated',b.status==='approved'?'Your application is approved. Complete your profile, services, and availability to start accepting bookings.':clean(b.reason)||'Your application is under review.')
+ await alert(e.user,'expert.verification','Expert application updated',b.status==='approved'?'Your profile is verified. Complete your profile, services, and availability to start accepting bookings.':clean(b.reason)||'Your application is under review.')
  let affected=[]
  if(b.status!=='approved'){
   affected=await upcomingFor(e.user)
@@ -403,7 +404,7 @@ router.patch('/admin/experts/:id/settings',...admin,async(req,res)=>{
  if(b.commissionPct!==undefined||b.isCoach!==undefined)assert(req.user.role==='superadmin','Only a superadmin can change commission or coach status.',403)
  if(b.commissionPct!==undefined){assert([15,20].includes(Number(b.commissionPct)),'Commission must be 15 or 20%.');set.commissionPct=Number(b.commissionPct)}
  if(b.isCoach!==undefined)set.isCoach=b.isCoach===true
- if(b.safetyOnCall!==undefined){assert(b.safetyOnCall!==true||e.verification.status==='approved','Only approved experts can be on call for safety alerts.');set.safetyOnCall=b.safetyOnCall===true}
+ if(b.safetyOnCall!==undefined){assert(b.safetyOnCall!==true||e.verification.status==='approved','Only verified experts can be on call for safety alerts.');set.safetyOnCall=b.safetyOnCall===true}
  if(b.introCallDone!==undefined)set['verification.introCallAt']=b.introCallDone===true?e.verification.introCallAt||new Date():null
  assert(Object.keys(set).length,'Nothing to change.')
  const before={commissionPct:e.commissionPct,isCoach:e.isCoach,safetyOnCall:e.safetyOnCall,introCallAt:e.verification.introCallAt}
@@ -467,6 +468,47 @@ router.get('/admin/care/users',...admin,async(req,res)=>{
  const filter={role:{$nin:['admin','superadmin','staff']}},term=clean(req.query.q).slice(0,80)
  if(term){const match=new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),'i');filter.$or=[{name:match},{email:match}]}
  await list(res,User,filter,req,null,'name email role status createdAt')
+})
+// One account, for the Users screen. Operational details only: health records, journals, documents and chats stay out.
+router.get('/admin/care/users/:id',...admin,async(req,res)=>{
+ const u=await User.findOne({_id:id(req.params.id),role:{$nin:['admin','superadmin','staff']}})
+ assert(u,'Account not found.',404)
+ // Delegated staff see only the parts their other permissions already allow.
+ const may=permission=>req.user.role!=='staff'||hasAdminPermission(req.user.adminPermissions,permission)
+ const isExpert=u.role==='expert',day=value=>value?new Date(value).toISOString().slice(0,10):''
+ const account={_id:u.id,name:u.name,email:u.email,role:u.role,status:u.status||'active',emailVerified:u.emailVerified===true,phone:u.notificationPhone||'',createdAt:u.createdAt,lastLoginAt:u.lastLoginAt||null,termsAcceptedAt:u.termsAcceptedAt||null,marketingOptIn:u.marketingOptIn===true}
+ let mother=null,expert=null,sessions=null
+ if(!isExpert){
+  const m=await Mother.findOne({user:u.id}).populate('coach','name email'),signup=u.profile||{}
+  account.phone=m?.notificationPhone||account.phone
+  mother={
+   profileComplete:signup.completed===true,stage:m?.stage||signup.stage||'',dueDate:day(m?.dueDate)||signup.dueDate||'',babyDob:day(m?.babyDob),firstPregnancy:m?.firstPregnancy??null,
+   language:m?.language||signup.language||'',interests:m?.interests?.length?m.interests:signup.services||[],
+   coach:m?.coach?{name:m.coach.name,email:m.coach.email}:null,plan:m?.plan||'',credits:m?.credits??0,
+   consents:{terms:m?.consents?.terms===true,privacy:m?.consents?.privacy===true,shareMedical:m?.consents?.shareMedical===true,whatsapp:m?.consents?.whatsapp===true},
+   deletionAt:m?.deletionAt||null,
+  }
+  await AccessLog.create({actor:req.user.id,mother:u.id,resource:'admin-account-view'})
+ }else if(may('experts.read')){
+  const e=await Expert.findOne({user:u.id}).populate('verification.reviewedBy','name')
+  if(e){
+   const v=e.verification||{},completion=profileCompletion(e)
+   expert={
+    profileId:e.id,hasPhoto:Boolean(e.photo?.id),headline:e.headline||'',bio:e.bio||'',city:e.city||'',languages:e.languages||[],yearsExp:e.yearsExp??null,registration:e.registration||'',serviceTypes:e.serviceTypes||[],
+    verification:{status:v.status||'draft',submittedAt:v.submittedAt||null,reviewedAt:v.reviewedAt||null,reviewedBy:v.reviewedBy?.name||'',introCallAt:v.introCallAt||null,reason:v.reason||''},
+    accepting:e.accepting===true,isCoach:e.isCoach===true,safetyOnCall:e.safetyOnCall===true,commissionPct:e.commissionPct,rating:e.rating||0,reviewCount:e.reviewCount||0,
+    missing:completion.missing.map(item=>item.label),
+    documents:(v.documents||[]).map(d=>({kind:d.kind||'document',name:d.name||'',status:d.status||'pending',expiresOn:d.expiresOn||''})),
+    services:(await Service.find({expert:u.id,archived:{$ne:true}})).map(s=>({_id:s.id,title:s.title,type:s.type,durationMin:s.durationMin,priceInr:s.priceInr,active:s.active!==false})),
+   }
+  }
+ }
+ if(may('bookings.read')){
+  const filter=isExpert?{expert:u.id}:{$or:[{mother:u.id},{user:u.id}]}
+  const rows=await Booking.find(filter).sort({startAt:-1,createdAt:-1}).limit(20).populate([{path:'expert',select:'name'},{path:'mother',select:'name'},{path:'service',select:'title'}])
+  sessions={total:await Booking.countDocuments(filter),items:rows.map(b=>({_id:b.id,with:isExpert?b.mother?.name||b.name:b.expert?.name||b.expertName||'',title:b.service?.title||'Consultation',startAt:b.startAt||null,date:b.dateKey||'',status:b.status}))}
+ }
+ res.set('Cache-Control','no-store').json({account,mother,expert,sessions})
 })
 router.patch('/admin/users/:id/status',...admin,async(req,res)=>{const u=await User.findById(id(req.params.id));assert(u&&u.id!==req.user.id,'Cannot change your own status.');assert(!['admin','superadmin','staff'].includes(u.role)||req.user.role==='superadmin','Only superadmin can manage administrative accounts.',403);assert(['active','suspended'].includes(req.body.status)&&clean(req.body.reason).length>=3,'A status and reason are required.');const before=u.status
  if(req.body.status==='suspended'){if(before!=='suspended')u.statusBeforeSuspension=before;u.status='suspended'}
