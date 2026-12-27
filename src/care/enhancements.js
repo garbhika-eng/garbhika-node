@@ -2,7 +2,6 @@ import {completeProfileQuery,profileCompletion,publicPhotoPath} from './profile-
 import {bookingReadiness} from './bookability.js'
 import {hasMeetCalendar} from './google.js'
 import {scheduledOn,scheduleLabel} from './schedules.js'
-import {credentialBlock} from './credentials.js'
 import {weeklyAdherence as adherence} from './schedules.js'
 import { Router } from 'express'
 import {loadCarePolicy} from './configuration.js'
@@ -10,14 +9,16 @@ import mongoose from 'mongoose'
 import User from '../models/User.js'
 import Booking from '../models/Booking.js'
 import AuditLog from '../models/AuditLog.js'
-import { requireAuth, requireRole, requireExpertWorkspaceRead, isReadOnlyExpert, requireAdminAccess } from '../middleware/auth.js'
+import { requireAuth, requireRole, requireExpertWorkspaceRead, isReadOnlyExpert, requireAdminAccess, requireRecentAuth } from '../middleware/auth.js'
+import { accountLimit } from '../middleware/limits.js'
 import { assert, clean } from '../utils/validation.js'
-import { Mother, Expert, Service, Availability, Note, Task, TaskCheck, Journal, LiveNote, RefundRequest, CareTemplate, Settings, Payout, Thread, Group, AccessLog, CommunityPost, Message } from './models.js'
+import { Mother, Expert, Service, Availability, Note, Task, TaskCheck, Journal, LiveNote, RefundRequest, Settings, Payout, Thread, Group, AccessLog, CommunityPost, Message } from './models.js'
 import { requireMotherBookingProfile } from './mother-profile.js'
 import { alert, slotsFor, refundBooking, transaction, motherFor, createBooking, activeExpertIds } from './booking.js'
-import { cancellationPolicy, DAY, MIN, istDate, plans, redFlags } from './policy.js'
+import { cancellationPolicy, DAY, istDate } from './policy.js'
 import { encrypt, decrypt } from './security.js'
 import { sharedHealth } from './health.js'
+import { paymentsConfigured, unpaidBlocked } from './integrations.js'
 const router=Router()
 const mother=[requireAuth,requireRole('mother')], expert=[requireAuth,requireRole('expert')], admin=[requireAuth,requireAdminAccess]
 const id=value=>{assert(mongoose.isValidObjectId(value),'Invalid identifier.');return value}
@@ -61,7 +62,7 @@ router.get('/expert/payouts',...expert,async(req,res)=>{const page=Math.max(1,Nu
 router.get('/admin/experts/:id/verification',...admin,async(req,res)=>{
  const e=await Expert.findById(id(req.params.id)).populate('user','name email status');assert(e,'Expert not found.',404);res.json({profile:e})
 })
-router.post('/bookings/:id/refund-request',...mother,async(req,res)=>{
+router.post('/bookings/:id/refund-request',...mother,accountLimit('refund-request'),async(req,res)=>{
  const b=await Booking.findOne({_id:id(req.params.id),mother:req.user.id});assert(b,'Booking not found.',404)
  assert(['credit','paid'].includes(b.payment?.kind)&&b.payment?.captured&&!b.payment.refunded,'No refundable payment or used credit exists for this session.',409)
  assert(clean(req.body.reason).length>=3,'Provide a refund reason.')
@@ -75,7 +76,7 @@ router.get('/admin/care/refund-requests',...admin,async(req,res)=>{
  const items=await RefundRequest.find({}).populate('mother','name').populate('booking','startAt status payment expertName').sort({createdAt:-1}).limit(100)
  res.json({items:items.map(r=>({...r.toObject(),policy:r.booking?cancellationPolicy(r.booking,'mother'):null}))})
 })
-router.post('/admin/refund-requests/:id/decision',...admin,async(req,res)=>{
+router.post('/admin/refund-requests/:id/decision',...admin,requireRecentAuth,async(req,res)=>{
  assert(['approved','denied'].includes(req.body.status)&&clean(req.body.reason).length>=3,'Decision and reason are required.')
  const r=await RefundRequest.findById(id(req.params.id));assert(r?.status==='pending','Pending request not found.',409)
  const b=await Booking.findById(r.booking);assert(b,'Booking not found.',404)
@@ -114,7 +115,7 @@ router.get('/admin/care/overview',...admin,async(req,res)=>{
  const payoutRows=await Payout.find().select('gross fee');const netRevenue=payoutRows.reduce((s,p)=>s+p.fee,0)
  res.json({mothers:await User.countDocuments({role:{$in:['user','mother']},status:'active'}),...await verifiedExpertCounts(active),sessions:rows.filter(b=>!dead.includes(b.status)).length,gmv,refundsInr,netRevenue,byService,confirmRate:requests.length?Math.round(requests.filter(b=>['confirmed','in_progress','completed'].includes(b.status)).length/requests.length*100):0,noShowRate:terminal.length?Math.round(terminal.filter(b=>b.status.startsWith('no_show')).length/terminal.length*100):0,pendingExperts:await Expert.countDocuments({'verification.status':'pending'}),pendingRequests:requests.filter(b=>['requested','proposed'].includes(b.status)).length,refunds:await RefundRequest.countDocuments({status:'pending'}),...queue})
 })
-router.put('/admin/care/settings',...admin,requireRole('superadmin'),async(req,res)=>{
+router.put('/admin/care/settings',...admin,requireRole('superadmin'),requireRecentAuth,async(req,res)=>{
  const {key,value}=req.body
  assert(['payoutTdsPct','supportEmail','defaultCommissionPct','bookingDefaults','redFlags','plans'].includes(key),'Unsupported setting.')
  if(key==='payoutTdsPct')assert(Number.isFinite(Number(value))&&value>=0&&value<=30,'TDS must be 0–30%.')
@@ -174,6 +175,34 @@ router.post('/expert/attention/:id/followed-up',...expert,async(req,res)=>{
  await audit(req,'care.follow_up',j.id,null,{mother:String(j.mother)},'Urgent check-in followed up')
  res.json({ok:true})
 })
+/** Runs `work` over every item, a few at a time, and keeps the results in their original order. */
+async function mapLimited(items, size, work) {
+  const results = new Array(items.length)
+  let next = 0
+  await Promise.all(Array.from({ length: Math.min(size, items.length) }, async () => {
+    while (next < items.length) { const index = next++; results[index] = await work(items[index]) }
+  }))
+  return results
+}
+/** Resolves with the promise, or rejects once the deadline has passed. */
+function before(deadline, promise) {
+  let timer
+  const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Availability took too long.')), Math.max(0, deadline - Date.now())) })
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer))
+}
+// "Next available" is only a hint on the directory, and working it out for every expert is the costly part
+// of the page. It is kept for half a minute; booking always checks the chosen slot again.
+const nextSlotCache = new Map()
+function nextSlot(expertId, serviceId, from, to) {
+  const key = [expertId, serviceId, from, to].join(':')
+  const known = nextSlotCache.get(key)
+  if (known && known.until > Date.now()) return known.value
+  const value = slotsFor(expertId, serviceId, from, to, { limit: 1 }).then(slots => slots[0]?.startAt || null)
+  nextSlotCache.set(key, { until: Date.now() + 30000, value })
+  value.catch(() => nextSlotCache.delete(key))
+  if (nextSlotCache.size > 2000) nextSlotCache.delete(nextSlotCache.keys().next().value)
+  return value
+}
 router.get('/experts', async (req, res) => {
   const filter = { 'verification.status': 'approved', ...completeProfileQuery() }
   if (req.query.service) filter.user = { $in: await Service.distinct('expert', { type: req.query.service, active: true }) }
@@ -203,9 +232,11 @@ router.get('/experts', async (req, res) => {
   const availabilityByExpert = new Map(availability.map(row => [String(row.expert), row]))
   const from = req.query.date || istDate()
   const to = req.query.date || istDate(new Date(Date.now() + 7 * DAY))
-  const items = []
-  for (const e of profiles) {
-    if (!e.user || !profileCompletion(e).complete) continue
+  const listed = profiles.filter(e => e.user && profileCompletion(e).complete)
+  // Each expert's calendar is a call to an outside service, so several are checked at once. One that is
+  // very slow is left without a "next available" time instead of holding up the whole directory.
+  const deadline = Date.now() + 4000
+  const items = await mapLimited(listed, 8, async e => {
     const key = String(e.user._id)
     const offered = servicesByExpert.get(key) || []
     const readiness = bookingReadiness(e, e.user, offered, availabilityByExpert.get(key), Date.now(), hasMeetCalendar(e))
@@ -214,34 +245,35 @@ router.get('/experts', async (req, res) => {
       for (const service of offered) {
         if (req.query.service && service.type !== req.query.service) continue
         try {
-          const slots = await slotsFor(e.user._id, service._id, from, to, { limit: 1 })
-          service.nextAvailable = slots[0]?.startAt || null
+          service.nextAvailable = await before(deadline, nextSlot(e.user._id, service._id, from, to))
           if (service.nextAvailable && (!nextAvailable || service.nextAvailable < nextAvailable)) nextAvailable = service.nextAvailable
         } catch {
           // One expert's calendar failure should leave the directory available.
         }
       }
     }
-    items.push({
+    return {
       _id: e._id, user: { _id: e.user._id, name: e.user.name }, headline: e.headline, bio: e.bio,
       city: e.city, languages: e.languages, yearsExp: e.yearsExp, photoUrl: publicPhotoPath(e), rating: e.rating,
       reviewCount: e.reviewCount, isCoach: e.isCoach, accepting: e.accepting === true, serviceTypes: e.serviceTypes || [],
       services: offered, nextAvailable, bookable: readiness.listed, bookingModes: readiness.modes,
       unavailableReasons: readiness.checks.filter(check => !check.done).map(check => check.label),
       verification: { status: 'approved' },
-    })
-  }
+    }
+  })
   res.set('Cache-Control', 'no-store').json({
     ...(includeAvailability ? { experts: items } : {}), items, page, limit, total,
-    paymentRequired: Boolean(process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET),
+    // While blocked, the screens still offer session credits and say that online payment is not available.
+    paymentRequired: paymentsConfigured() || unpaidBlocked(),
+    paymentUnavailable: unpaidBlocked(),
   })
 })
 router.get('/community/posts',...mother,async(req,res)=>{
  const page=Math.max(1,Number(req.query.page)||1),limit=25
  res.json({items:await CommunityPost.find({status:'visible'}).select('-reports').populate('author','name').sort({createdAt:-1}).skip((page-1)*limit).limit(limit),page,limit,total:await CommunityPost.countDocuments({status:'visible'})})
 })
-router.post('/community/posts',...mother,async(req,res)=>{assert(clean(req.body.body).length>=3&&clean(req.body.body).length<=3000,'Post must contain 3–3000 characters.');res.status(201).json({post:await CommunityPost.create({author:req.user.id,body:clean(req.body.body)})})})
-router.post('/community/posts/:id/report',...mother,async(req,res)=>{assert(clean(req.body.reason).length>=3,'Provide a reason.');const p=await CommunityPost.findOne({_id:id(req.params.id),status:'visible'});assert(p,'Post not found.',404);assert(!p.reports.some(r=>String(r.user)===req.user.id),'Already reported.',409);p.reports.push({user:req.user.id,reason:clean(req.body.reason).slice(0,500)});await p.save();res.json({ok:true})})
+router.post('/community/posts',...mother,accountLimit('community-post'),async(req,res)=>{assert(clean(req.body.body).length>=3&&clean(req.body.body).length<=3000,'Post must contain 3–3000 characters.');res.status(201).json({post:await CommunityPost.create({author:req.user.id,body:clean(req.body.body)})})})
+router.post('/community/posts/:id/report',...mother,accountLimit('report'),accountLimit('report-hour'),async(req,res)=>{assert(clean(req.body.reason).length>=3,'Provide a reason.');const p=await CommunityPost.findOne({_id:id(req.params.id),status:'visible'});assert(p,'Post not found.',404);assert(!p.reports.some(r=>String(r.user)===req.user.id),'Already reported.',409);p.reports.push({user:req.user.id,reason:clean(req.body.reason).slice(0,500)});await p.save();res.json({ok:true})})
 router.get('/admin/care/community-reports',...admin,async(req,res)=>res.json({items:await CommunityPost.find({'reports.0':{$exists:true},status:'visible'}).populate('author','name').sort({createdAt:-1}).limit(100)}))
 router.patch('/admin/community/posts/:id',...admin,async(req,res)=>{
  assert(['visible','removed'].includes(req.body.status)&&clean(req.body.reason).length>=3,'Decision and reason are required.')

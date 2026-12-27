@@ -6,10 +6,10 @@ import {Expert,Document,Task,TaskCheck,CareTemplate} from './models.js'
 import Booking from '../models/Booking.js'
 import AuditLog from '../models/AuditLog.js'
 import User from '../models/User.js'
-import {credentialBlock,validateCredentialInput,documentExpiry,requiredCredentials,applicationDocumentSpecs,matchesApplicationDocument} from './credentials.js'
-import {normalizeSchedule,scheduledOn,scheduleDates,scheduleLabel} from './schedules.js'
+import {credentialBlock,validateCredentialInput,documentExpiry,requiredCredentials} from './credentials.js'
+import {normalizeSchedule,scheduledOn,scheduleDates} from './schedules.js'
 import {slotsFor,alert} from './booking.js'
-import {DAY,istDate,validDate} from './policy.js'
+import {istDate,validDate} from './policy.js'
 const router=Router(),expert=[requireAuth,requireRole('expert')],mother=[requireAuth,requireRole('mother')],admin=[requireAuth,requireAdminAccess]
 const id=x=>{assert(mongoose.isValidObjectId(x),'Invalid identifier.');return x}
 async function client(req,motherId){assert(await Booking.exists({expert:req.user.id,mother:id(motherId),status:{$in:['confirmed','in_progress','completed']}}),'An eligible client booking is required.',403)}
@@ -41,6 +41,7 @@ router.patch('/admin/experts/:id/documents/:documentId',...admin,async(req,res)=
  assert(['verified','rejected'].includes(input.status)&&clean(input.reason).length>=3,'Choose verified/rejected and enter a reason.')
  const fields=validateCredentialInput({kind:input.kind||before.kind,serviceType:input.serviceType||before.serviceType,expiresOn:input.expiresOn===undefined?before.expiresOn:input.expiresOn})
  if(input.status==='verified')assert(!fields.expiresOn||documentExpiry(fields)>=Date.now(),'An expired document cannot be verified.')
+ // nosemgrep -- reviewed: index comes from findIndex, not from the request
  e.verification.documents[index]={...before,...fields,status:input.status,reviewReason:clean(input.reason).slice(0,1000),verifiedBy:req.user.id,verifiedAt:new Date()}
  e.markModified('verification.documents')
  // Adopt the strict policy when all four document categories have individually verified records.

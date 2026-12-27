@@ -3,6 +3,7 @@
 import 'dotenv/config'
 import mongoose from 'mongoose'
 import User from '../models/User.js'
+import { clearPasswordLocks } from '../services/login-throttle.js'
 
 const [email, password] = [
   String(process.argv[2] || '')
@@ -30,6 +31,7 @@ if (user?.envManagedAdmin) {
   user.resetTokenExpires = null
   user.tokenVersion = (user.tokenVersion || 0) + 1
   await user.save()
+  await clearPasswordLocks('user:' + email, 'change:' + user.id)
   console.log(`Password updated for ${email}.`)
 }
 await mongoose.disconnect()

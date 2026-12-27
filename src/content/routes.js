@@ -1,12 +1,12 @@
 // Blogs, glossary and knowledge base: public reading, and writing for administrators.
 import express from 'express'
-import rateLimit from 'express-rate-limit'
 import AuditLog from '../models/AuditLog.js'
 import { requireAuth, requireAdminAccess } from '../middleware/auth.js'
 import { assert, clean, escapeRegex } from '../utils/validation.js'
 import { processExpertPhoto } from '../care/expert-photo.js'
 import { ContentItem, ContentImage, CONTENT_TYPES } from './models.js'
 import { STARTER_CONTENT } from './starter.js'
+import { limiter } from '../middleware/limits.js'
 
 const router = express.Router()
 const admin = [requireAuth, requireAdminAccess]
@@ -28,6 +28,7 @@ export const slugify = value => String(value || '').normalize('NFKD').replace(/[
 export const readMinutes = body => Math.max(1, Math.round(String(body || '').trim().split(/\s+/).filter(Boolean).length / 200))
 
 // Text is stored exactly as typed, without control characters. The website never renders it as HTML.
+// eslint-disable-next-line no-control-regex -- removing control characters is the point
 const plain = value => String(value ?? '').replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '')
 const line = value => plain(value).replace(/\s+/g, ' ').trim()
 
@@ -140,7 +141,7 @@ router.get('/content/:kind/:slug', async (req, res) => {
   res.set('Cache-Control', 'no-cache').json({ item, related })
 })
 
-const feedbackLimit = rateLimit({ windowMs: 60 * 60 * 1000, limit: 30, standardHeaders: 'draft-8', legacyHeaders: false })
+const feedbackLimit = limiter('feedback')
 router.post('/content/knowledge-base/:slug/feedback', feedbackLimit, async (req, res) => {
   assert(typeof req.body.helpful === 'boolean', 'Tell us whether the article helped.')
   const result = await ContentItem.updateOne(

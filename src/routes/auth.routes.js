@@ -9,10 +9,10 @@ import { requireAuth, resolveUser } from '../middleware/auth.js'
 import {
   assert,
   clean,
-  passwordOk,
   validEmail,
 } from '../utils/validation.js'
 import { createResetToken, sha256 } from '../services/tokens.js'
+import { guardPassword, clearPasswordLocks, rememberDevice } from '../services/login-throttle.js'
 import { sendMail, sendMailSafely, clientUrl } from '../services/email.js'
 import {
   challengeFor,
@@ -22,7 +22,14 @@ import {
   issueOtp,
   otpDigest,
 } from '../services/verification.js'
+import { answerAsNewSignup, resendDecoy, guessDecoy } from '../services/signup-decoy.js'
 import { authoritativeGoogleEmail, googleLoginClientId, verifyGoogleCredential } from '../services/google-login.js'
+import { assertNewPassword, verifyPasswordFor } from '../services/passwords.js'
+import { securityEvent, securityAlert } from '../services/security-log.js'
+import { disconnectUser } from '../care/realtime.js'
+import { ipKeyGenerator } from 'express-rate-limit'
+import { limiter, takeQuota } from '../middleware/limits.js'
+import { verifyToken } from '../services/tokens.js'
 const router = Router()
 
 router.get('/google/config', (_req, res) => {
@@ -135,38 +142,54 @@ router.post('/register', async (req, res) => {
     'Name must be between 2 and 80 characters.',
   )
   assert(validEmail(email), 'Please enter a valid email address.')
-  assert(
-    passwordOk(password),
-    'Password must be at least 8 characters and no more than 72 UTF-8 bytes.',
-  )
+  await assertNewPassword(password, { context: [email, name] })
   assert(password === req.body.confirmPassword, 'Passwords do not match.')
   assert(
     req.body.acceptTerms === true,
     'Please accept the terms and privacy policy.',
   )
-  assert(
-    email !== (process.env.ADMIN_EMAIL || '').trim().toLowerCase(),
-    'This email cannot be used for customer signup.',
-    409,
-  )
-  assert(
-    !(await User.exists({ email })),
-    'An account with this email already exists. Sign in or reset your password.',
-    409,
-  )
-  const user = await User.create({
-    name,
-    email,
-    passwordHash: await User.hashPassword(password),
-    role: 'mother',
-    emailVerified: false,
-    verificationMethod: null,
-    termsAcceptedAt: new Date(),
-    termsVersion: '2026-10-16',
-    marketingOptIn: req.body.marketingOptIn === true,
-  })
+  // An address that already has an account gets the same answer as a new one (see signup-decoy.js).
+  const taken = () => {
+    securityEvent(req, 'auth.register', { result: 'denied', details: { reason: 'email already registered' } })
+    return answerAsNewSignup(res, { email, password, failedMessage: 'Account created. Use Resend code to retry email delivery.' })
+  }
+  if (email === (process.env.ADMIN_EMAIL || '').trim().toLowerCase() || await User.exists({ email })) return taken()
+  let user
+  try {
+    user = await User.create({
+      name,
+      email,
+      passwordHash: await User.hashPassword(password),
+      role: 'mother',
+      emailVerified: false,
+      verificationMethod: null,
+      termsAcceptedAt: new Date(),
+      termsVersion: '2026-10-16',
+      marketingOptIn: req.body.marketingOptIn === true,
+    })
+  } catch (error) {
+    if (error.code !== 11000) throw error // two sign-ups for one address at the same moment
+    return taken()
+  }
+  securityEvent(req, 'auth.register', { actor: user })
   return beginRegistrationVerification(user, res)
 })
+
+// Records the outcome of a password attempt, including lockouts, then enforces it.
+async function passwordStep(req, identity, user, password, { event, message }) {
+  let matched
+  try {
+    matched = await guardPassword(req, identity, () => verifyPasswordFor(user, password))
+  } catch (error) {
+    if (error.status === 429) {
+      securityEvent(req, event, { result: 'locked', actor: user })
+      if (identity.startsWith('admin:') && user) securityAlert('administrator sign-in locked', `Repeated wrong passwords locked the admin sign-in for ${user.email}.`)
+    }
+    throw error
+  }
+  securityEvent(req, event, { result: matched ? 'success' : 'failure', actor: user || undefined })
+  assert(matched, message, 401)
+}
 router.post('/login', async (req, res) => {
   const email = clean(req.body.email).toLowerCase(),
     password = req.body.password
@@ -182,25 +205,25 @@ router.post('/login', async (req, res) => {
     role: { $in: ['user','mother','expert'] },
     envManagedAdmin: { $ne: true },
   }).select('+passwordHash')
-  assert(
-    user && (await user.verifyPassword(password)),
-    'Incorrect email or password.',
-    401,
-  )
+  await passwordStep(req, 'user:' + email, user, password, { event: 'auth.login', message: 'Incorrect email or password.' })
   await User.updateOne(
     { _id: user.id, tokenVersion: { $exists: false } },
     { $set: { tokenVersion: 0 } },
   )
   assert(!['suspended','deleted'].includes(user.status), 'This account is not active.',403)
-  if (!verified(user))
+  if (!verified(user)) {
+    rememberDevice(req, res, 'user:' + email)
     return res.json({
       verificationRequired: true,
       challenge: challengeFor(user),
       email: user.email,
       devBypassAvailable: developmentBypass(),
     })
+  }
   user.lastLoginAt=new Date();await user.save()
-  res.json(await issueSession(user,res))
+  const session=await issueSession(user,res)
+  rememberDevice(req,res,'user:'+email)
+  res.json(session)
 })
 router.post('/admin/login', async (req, res) => {
   const username = clean(req.body.username).toLowerCase(),
@@ -217,27 +240,32 @@ router.post('/admin/login', async (req, res) => {
     role: { $in: ['admin','superadmin','staff'] },
     $or: [{ envManagedAdmin: true }, { role: 'staff', envManagedAdmin: { $ne: true } }],
   }).select('+passwordHash')
-  assert(
-    user && (await user.verifyPassword(password)),
-    'Incorrect username or password.',
-    401,
-  )
+  await passwordStep(req, 'admin:' + username, user, password, { event: 'auth.admin_password', message: 'Incorrect username or password.' })
   assert(user.status!=='suspended'&&user.status!=='deleted','This account is not active.',403)
-  res.json(await issueSession(user,res))
+  const session=await issueSession(user,res)
+  rememberDevice(req,res,'admin:'+username)
+  res.set('Cache-Control','no-store').json(session)
 })
-router.post('/verification/resend', async (req, res) => {
+// Counted per account (the one named in the signed challenge), so changing address does not reset it.
+const resendLimit = limiter('code-resend', {
+  keyGenerator: req => {
+    try { return String(verifyToken(req.body.challenge).sub) } catch { return ipKeyGenerator(req.ip) }
+  },
+})
+router.post('/verification/resend', resendLimit, async (req, res) => {
   const payload = readChallenge(req.body.challenge)
   const user = await User.findOne({
     _id: payload.sub,
     role: { $in: ['user','mother','expert'] },
     tokenVersion: payload.version,
   })
+  const decoy = user ? null : await resendDecoy(payload.sub)
   assert(
-    user && !verified(user),
+    decoy || (user && !verified(user)),
     'Verification session is no longer valid.',
     400,
   )
-  const delivery = await issueOtp(user)
+  const delivery = decoy || await issueOtp(user)
   res.json({
     message: developmentBypass()
       ? 'Development code generated. It expires in 10 minutes.'
@@ -259,8 +287,9 @@ router.post('/verification/confirm', async (req, res) => {
   const attempt = await User.findOneAndUpdate(
     filter,
     { $inc: { otpAttempts: 1 } },
-    { new: true },
+    { returnDocument: 'after' },
   )
+  if (!attempt) assert(!await guessDecoy(payload.sub), 'Incorrect code. Request a new code after 5 unsuccessful attempts.')
   assert(attempt, 'Code expired or attempt limit reached. Request a new code.')
   const user = await User.findOneAndUpdate(
     {
@@ -275,7 +304,7 @@ router.post('/verification/confirm', async (req, res) => {
       },
       $unset: { otpHash: 1, otpExpires: 1, otpSentAt: 1 },
     },
-    { new: true },
+    { returnDocument: 'after' },
   )
   assert(
     user,
@@ -306,7 +335,7 @@ router.post('/verification/development-bypass', async (req, res) => {
       $set: { emailVerified: true, verificationMethod: 'development' },
       $unset: { otpHash: 1, otpExpires: 1, otpSentAt: 1 },
     },
-    { new: true },
+    { returnDocument: 'after' },
   )
   assert(user, 'Verification session is no longer valid.')
   res.json(await issueSession(user,res))
@@ -333,6 +362,8 @@ router.post('/logout', async (req, res) => {
   if (userId) {
     await User.updateOne({ _id: userId }, { $inc: { tokenVersion: 1 } })
     await Refresh.deleteMany({ user: userId })
+    disconnectUser(userId)
+    securityEvent(req, 'auth.logout', { actor: account || { id: userId } })
   }
   clearCookie(res,portal)
   res.json({ message: 'Signed out on all devices.' })
@@ -344,28 +375,25 @@ router.post('/forgot-password', async (req, res) => {
     email,
     role: { $in: ['user','mother','expert'] },
     envManagedAdmin: { $ne: true },
-  })
-  if (user) {
+  }).select('+resetTokenExpires')
+  // A link lives for 30 minutes; do not send another within a minute of the last one.
+  const justSent = user?.resetTokenExpires && +user.resetTokenExpires - Date.now() > 29 * 60 * 1000
+  // Over the account's quota nothing is sent, and the answer stays the same.
+  if (user && !justSent && await takeQuota('forgot-password-account', String(user.id))) {
     const { token, hash, expires } = createResetToken()
     await User.updateOne(
       { _id: user.id },
       { $set: { resetTokenHash: hash, resetTokenExpires: expires } },
     )
-    try {
-      const sent = await sendMail({
-        to: email,
-        subject: 'Reset your Garbhika password',
-        text: `Set a new password within 30 minutes: ${clientUrl()}/reset-password?token=${token}`,
-      })
-      if (!sent)
-        console.warn(
-          'Password-reset email unavailable; configure Brevo or SMTP.',
-        )
-    } catch {
-      console.warn(
-        'Password-reset delivery failed; please check email configuration.',
-      )
-    }
+    // Not awaited: a slower reply for real accounts would reveal which emails are registered.
+    sendMail({
+      to: email,
+      subject: 'Reset your Garbhika password',
+      text: `Set a new password within 30 minutes: ${clientUrl()}/reset-password?token=${token}`,
+    }).then(sent => {
+      if (!sent) console.warn('Password-reset email unavailable; configure Brevo or SMTP.')
+    }).catch(() => console.warn('Password-reset delivery failed; please check email configuration.'))
+    securityEvent(req, 'auth.password_reset_requested', { actor: user })
   }
   res.json({
     message: 'If an account exists for that email, a reset link has been sent.',
@@ -376,25 +404,30 @@ router.post('/reset-password', async (req, res) => {
     /^[a-f0-9]{64}$/.test(clean(req.body.token)),
     'This reset link is invalid or has expired.',
   )
-  assert(
-    passwordOk(req.body.password),
-    'Password must be at least 8 characters and no more than 72 UTF-8 bytes.',
-  )
+  const link = {
+    role: { $in: ['user','mother','expert'] },
+    envManagedAdmin: { $ne: true },
+    resetTokenHash: sha256(req.body.token),
+    resetTokenExpires: { $gt: new Date() },
+  }
+  // Checked before the link is used up, so a rejected password can simply be replaced.
+  const owner = await User.findOne(link).select('name email')
+  assert(owner, 'This reset link is invalid or has expired.')
+  await assertNewPassword(req.body.password, { context: [owner.email, owner.name] })
   const user = await User.findOneAndUpdate(
-    {
-      role: { $in: ['user','mother','expert'] },
-      envManagedAdmin: { $ne: true },
-      resetTokenHash: sha256(req.body.token),
-      resetTokenExpires: { $gt: new Date() },
-    },
+    link,
     {
       $set: { passwordHash: await User.hashPassword(req.body.password) },
       $unset: { resetTokenHash: 1, resetTokenExpires: 1 },
       $inc: { tokenVersion: 1 },
     },
-    { new: true },
+    { returnDocument: 'after' },
   )
   assert(user, 'This reset link is invalid or has expired.')
+  await clearPasswordLocks('user:' + user.email, 'change:' + user.id)
+  await Refresh.deleteMany({ user: user.id })
+  disconnectUser(user.id)
+  securityEvent(req, 'auth.password_reset', { actor: user })
   sendMailSafely({
     to: user.email,
     subject: 'Your Garbhika password was changed',

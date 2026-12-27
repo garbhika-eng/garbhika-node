@@ -1,6 +1,7 @@
 import { createHmac,timingSafeEqual } from 'node:crypto'
 import Booking from '../models/Booking.js'
 import { assert } from '../utils/validation.js'
+import { securityEvent } from '../services/security-log.js'
 import { daily,roomFor } from './integrations.js'
 import { MIN } from './policy.js'
 export async function joinToken(booking,user,{audioOnly=false}={}) {
@@ -15,11 +16,17 @@ export async function joinToken(booking,user,{audioOnly=false}={}) {
 export async function videoWebhook(req,res,next) {
  try {
    const signature=req.get('x-webhook-signature'),timestamp=req.get('x-webhook-timestamp'),secret=process.env.DAILY_WEBHOOK_SECRET
-   assert(secret&&signature&&timestamp,'Video webhook signature required.',401)
+   if(!(secret&&signature&&timestamp)){
+     securityEvent(req,'webhook.rejected',{result:'denied',details:{provider:'daily',reason:'unsigned'}})
+     assert(false,'Video webhook signature required.',401)
+   }
    // Daily signs the timestamp plus the raw JSON payload using the base64 webhook secret.
    const expected=createHmac('sha256',Buffer.from(secret,'base64')).update(timestamp+'.'+req.body.toString()).digest('base64')
    const a=Buffer.from(expected),b=Buffer.from(signature)
-   assert(a.length===b.length&&timingSafeEqual(a,b)&&Math.abs(Date.now()/1000-Number(timestamp))<300,'Invalid or expired video webhook.',401)
+   if(!(a.length===b.length&&timingSafeEqual(a,b)&&Math.abs(Date.now()/1000-Number(timestamp))<300)){
+     securityEvent(req,'webhook.rejected',{result:'denied',details:{provider:'daily'}})
+     assert(false,'Invalid or expired video webhook.',401)
+   }
    const event=JSON.parse(req.body.toString());if(event.test==='test')return res.json({received:true});const p=event.payload||{},name=p.room||p.room_name
    const booking=await Booking.findOne({roomId:name});if(!booking)return res.json({received:true})
    const side=String(p.user_id)===String(booking.mother)?'mother':String(p.user_id)===String(booking.expert)?'expert':null

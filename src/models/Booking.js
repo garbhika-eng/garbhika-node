@@ -40,6 +40,7 @@ const bookingSchema = new mongoose.Schema(
     payment: { kind: String, amount: Number, orderId: String, paymentId: String, status: String, captured: Boolean, creditUsed: Boolean, refundedInr: {type:Number,default:0}, refundFraction: Number, refundState: String, refundReason: String, refunded: { type:Boolean, default:false } },
     roomId: String, roomUrl: String, attendance: { motherJoinAt: Date, expertJoinAt: Date, motherLeaveAt: Date, expertLeaveAt: Date },
     cancel: { by: String, at: Date, reason: String }, payoutId: { type: mongoose.Schema.Types.ObjectId, ref:'Payout' },
+    noteReminderAt: Date, // when the missing-session-note check last dealt with this booking
     name: { type: String, required: true, trim: true, maxlength: 80 },
     intakeCipher: { type: String, select: false },
     createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
@@ -89,6 +90,14 @@ bookingSchema.index(
 bookingSchema.index({ expert: 1, dateKey: 1, status: 1 })
 bookingSchema.index({ expert: 1, startAt: 1, status: 1 })
 bookingSchema.index({ mother: 1, status: 1, startAt: 1, endAt: 1 })
+// For the other lookups the API and its background work make (see audit/api/query-plans.mjs).
+bookingSchema.index({ user: 1, preferredDate: -1 }, { sparse: true })
+bookingSchema.index({ createdAt: -1 })
+bookingSchema.index({ service: 1 }, { sparse: true })
+bookingSchema.index({ 'payment.orderId': 1 }, { sparse: true })
+bookingSchema.index({ 'payment.refundState': 1 }, { sparse: true })
+bookingSchema.index({ 'retiredMeetings.expert': 1 }, { sparse: true })
+bookingSchema.index({ 'retiredMeetings.0': 1 }, { sparse: true })
 
 export { interests, timeSlots, statuses, activeStatuses }
 export default mongoose.model('Booking', bookingSchema)

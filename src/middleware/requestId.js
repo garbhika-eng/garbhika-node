@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto'
 
 // Gives every request an id so a log line can be matched to an error report.
 export function requestId(req, res, next) {
-  req.id = req.headers['x-request-id'] && String(req.headers['x-request-id']).length <= 100 ? String(req.headers['x-request-id']) : randomUUID()
+  // A caller's id is kept only if it cannot distort a log line.
+  const given = String(req.headers['x-request-id'] || '')
+  req.id = /^[A-Za-z0-9._-]{1,64}$/.test(given) ? given : randomUUID()
   res.setHeader('X-Request-Id', req.id)
   next()
 }

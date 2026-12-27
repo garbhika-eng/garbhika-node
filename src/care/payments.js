@@ -3,6 +3,7 @@ import { groupPayment } from './groups.js'
 import { Mother, Subscription, WebhookEvent } from './models.js'
 import { assert } from '../utils/validation.js'
 import { validSignature } from './security.js'
+import { securityEvent } from '../services/security-log.js'
 import { paymentMock,razor } from './integrations.js'
 import { onConfirmed,refundBooking,transaction,alert } from './booking.js'
 import { plans,DAY } from './policy.js'
@@ -30,7 +31,7 @@ export async function processPayment(payment) {
      'payment.paymentId': payment.id,
      'payment.status': payment.status,
      'payment.captured': captured,
-   } }, { new: true })
+   } }, { returnDocument: 'after' })
    if (!result) continue
 
    if (captured && (terminal || expired)) await refundBooking(result, result.payment.refundFraction || 1)
@@ -41,7 +42,10 @@ export async function processPayment(payment) {
 }
 export async function paymentWebhook(req,res,next) {
  try{
-   assert(validSignature(req.body,req.get('x-razorpay-signature'),process.env.RAZORPAY_WEBHOOK_SECRET),'Invalid webhook signature.',401)
+   if(!validSignature(req.body,req.get('x-razorpay-signature'),process.env.RAZORPAY_WEBHOOK_SECRET)){
+     securityEvent(req,'webhook.rejected',{result:'denied',details:{provider:'razorpay'}})
+     assert(false,'Invalid webhook signature.',401)
+   }
    const event=JSON.parse(req.body.toString()),key=req.get('x-razorpay-event-id')
    if(key&&await WebhookEvent.exists({key,processedAt:{$exists:true}}))return res.json({received:true})
    const p=event.payload?.payment?.entity
@@ -58,7 +62,7 @@ export async function paymentWebhook(req,res,next) {
    }
    if(['subscription.halted','subscription.cancelled','subscription.completed'].includes(event.event)){
      const provider=event.payload?.subscription?.entity
-     const sub=await Subscription.findOneAndUpdate({providerId:provider?.id},{$set:{status:event.event.split('.')[1]}},{new:true})
+     const sub=await Subscription.findOneAndUpdate({providerId:provider?.id},{$set:{status:event.event.split('.')[1]}},{returnDocument: 'after'})
      if(sub)await alert(sub.mother,'subscription.changed','Membership status changed','Open Membership for payment and renewal details.')
    }
    if(key)await WebhookEvent.updateOne({key},{$set:{processedAt:new Date()}},{upsert:true})

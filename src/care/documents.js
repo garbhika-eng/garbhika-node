@@ -9,6 +9,8 @@ import { assert,clean } from '../utils/validation.js'
 import { encryptBuffer,decryptBuffer } from './security.js'
 import { isAdmin } from './policy.js'
 import { hasAdminPermission } from '../services/admin-permissions.js'
+import { assertClean } from '../services/malware-scan.js'
+import { securityEvent } from '../services/security-log.js'
 const router=Router()
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 const IMAGE_MIME_TYPES = ['image/jpeg', 'image/png']
@@ -56,6 +58,7 @@ async function normalizeImage(input) {
 
 async function uploadDocument(req, res, allowPdf) {
   const file = readUpload(req.body, allowPdf)
+  await assertClean(req, file.buffer)
   const owner = req.user.id
   assert(await Document.countDocuments({owner}) < 50, 'Document limit reached. Contact support to upload more.', 429)
   const isPdf = file.mime === PDF_MIME_TYPE
@@ -75,6 +78,7 @@ async function uploadDocument(req, res, allowPdf) {
       return created
     })
   } catch(error) {
+    // nosemgrep -- reviewed: MongoDB job key, not SQL
     if(s3Key)await Job.updateOne({key:'document-delete:orphan:'+s3Key},{$setOnInsert:{type:'document-delete',payload:{key:s3Key,bucket:process.env.AWS_S3_BUCKET},dueAt:new Date()}},{upsert:true})
     throw error
   }
@@ -90,6 +94,7 @@ router.get('/care/documents/:id',requireAuth,async(req,res)=>{
   allowed=!!await Expert.exists({user:document.owner,'verification.documents.documentId':document.id})
  if(!allowed){const messages=await Message.find({'attachments.documentId':document.id}).distinct('thread');allowed=!!await Thread.exists({_id:{$in:messages},$or:[{mother:req.user.id},{expert:req.user.id}]})}
  assert(allowed,'Document not found.',404)
+ if(String(document.owner)!==req.user.id)securityEvent(req,'file.download',{actor:req.user,target:document.id})
  if(document.s3Key)return res.set('Cache-Control','no-store').json({name:document.name,mime:document.mime,url:await downloadUrl(document.s3Key,document.name)})
  res.set('Cache-Control','no-store').json({name:document.name,mime:document.mime,base64:decryptBuffer(document.cipher).toString('base64')})
 })

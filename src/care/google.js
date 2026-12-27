@@ -2,10 +2,10 @@ import { Router } from 'express'
 import jwt from 'jsonwebtoken'
 import { randomUUID } from 'node:crypto'
 import Booking from '../models/Booking.js'
-import User from '../models/User.js'
 import { Expert, Job } from './models.js'
 import { requireAuth, requireRole, requireExpertWorkspaceRead } from '../middleware/auth.js'
 import { encrypt, decrypt } from './security.js'
+import { verifyToken } from '../services/tokens.js'
 import { assert } from '../utils/validation.js'
 import { transaction } from './transactions.js'
 export function hasMeetCalendar(profile) {
@@ -14,6 +14,7 @@ export function hasMeetCalendar(profile) {
 
 const router = Router()
 const cache = new Map()
+const busyInFlight = new Map()
 const refreshingCalendars = new Map()
 const calendarScope = 'https://www.googleapis.com/auth/calendar.readonly'
 const eventScope = 'https://www.googleapis.com/auth/calendar.events.owned'
@@ -81,7 +82,8 @@ router.get('/expert/google/status', requireAuth, requireExpertWorkspaceRead, asy
 router.get('/expert/google/connect', requireAuth, requireRole('expert'), async (req, res) => {
   assert(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET && process.env.GOOGLE_REDIRECT_URI,
     'Configure Google OAuth client and redirect URI.', 503)
-  const state = jwt.sign({ sub: req.user.id, purpose: 'google-calendar', version: req.user.tokenVersion || 0 }, process.env.JWT_SECRET, { expiresIn: '10m' })
+  const state = jwt.sign({ sub: req.user.id, purpose: 'google-calendar', version: req.user.tokenVersion || 0 },
+    process.env.JWT_SECRET, { algorithm: 'HS256', expiresIn: '10m' })
   const query = new URLSearchParams({
     client_id: process.env.GOOGLE_CLIENT_ID,
     redirect_uri: process.env.GOOGLE_REDIRECT_URI,
@@ -97,13 +99,28 @@ router.get('/expert/google/connect', requireAuth, requireRole('expert'), async (
 const calendarPage = query => (process.env.CLIENT_URL || 'http://localhost:5173').split(',')[0] + '/expert/calendar?calendar=' + query
 
 // Google sends the expert's own browser here, so every outcome returns to the calendar page with a short reason code.
-router.get('/expert/google/callback', async (req, res) => {
+router.get('/expert/google/callback', (req, res) => {
   try {
-    await connectCalendar(req)
-    res.redirect(calendarPage('connected'))
+    // Nothing is linked here: this request carries no sign-in, so anyone could have started it. The code
+    // goes back to the website (after "#", which browsers never send to a server), and the signed-in
+    // expert completes the link below.
+    readState(req.query.state)
+    because('denied', () => assert(typeof req.query.code === 'string' && !req.query.error, 'Calendar access was not granted.'))
+    res.redirect(calendarPage('finish') + '#' + new URLSearchParams({ code: req.query.code, state: req.query.state }))
   } catch (error) {
     console.warn('Google Calendar connection failed:', error.message)
     res.redirect(calendarPage('error&reason=' + (req.query.error ? 'denied' : error.reason || 'failed')))
+  }
+})
+
+router.post('/expert/google/complete', requireAuth, requireRole('expert'), async (req, res) => {
+  try {
+    await connectCalendar(req)
+    res.json({ connected: true })
+  } catch (error) {
+    if (!error.reason) throw error
+    console.warn('Google Calendar connection failed:', error.message)
+    res.status(error.status || 400).json({ message: 'Google Calendar could not be connected.', reason: error.reason })
   }
 })
 
@@ -111,17 +128,23 @@ const because = (reason, run) => {
   try { return run() } catch (error) { error.reason = reason; throw error }
 }
 
-async function connectCalendar(req) {
-  let state
-  because('expired', () => {
-    try { state = jwt.verify(req.query.state, process.env.JWT_SECRET) } catch { assert(false, 'Calendar connection expired.', 401) }
+function readState(value) {
+  return because('expired', () => {
+    let state
+    try { state = verifyToken(value) } catch { assert(false, 'Calendar connection expired.', 401) }
     assert(state.purpose === 'google-calendar', 'Invalid OAuth state.', 401)
+    return state
   })
-  const user = await User.findById(state.sub)
-  assert(user && user.role === 'expert' && user.status === 'active' && user.tokenVersion === state.version,
-    'Expert session changed. Start again.', 403)
-  because('denied', () => assert(typeof req.query.code === 'string', 'Calendar access was not granted.'))
-  const data = await token({ grant_type: 'authorization_code', code: req.query.code, redirect_uri: process.env.GOOGLE_REDIRECT_URI })
+}
+
+async function connectCalendar(req) {
+  const state = readState(req.body.state), user = req.user
+  // Only the expert who pressed Connect can finish it, so a link sent to someone else cannot attach
+  // their calendar to this account.
+  because('expired', () => assert(state.sub === user.id && user.status === 'active' && (user.tokenVersion || 0) === state.version,
+    'This calendar connection was started by a different sign-in.', 403))
+  because('denied', () => assert(typeof req.body.code === 'string' && req.body.code.length <= 2048, 'Calendar access was not granted.'))
+  const data = await token({ grant_type: 'authorization_code', code: req.body.code, redirect_uri: process.env.GOOGLE_REDIRECT_URI })
   assert(data.refresh_token, 'A refresh token is required. Reconnect and grant access.')
   const scopes = String(data.scope || '').split(' ')
   because('permissions', () => assert(scopes.includes(calendarScope) && scopes.includes(eventScope), 'Grant both requested Google Calendar permissions.', 403))
@@ -160,6 +183,12 @@ export async function googleBusy(expertId, date) {
   const cacheKey = String(expertId) + ':' + date
   const previous = cache.get(cacheKey)
   if (previous && previous.expiresAt > Date.now()) return previous.items
+  // Visitors who arrive together when the cached answer expires share one call to Google.
+  if (!busyInFlight.has(cacheKey)) busyInFlight.set(cacheKey, readBusy(expertId, date, cacheKey).finally(() => busyInFlight.delete(cacheKey)))
+  return busyInFlight.get(cacheKey)
+}
+
+async function readBusy(expertId, date, cacheKey) {
   const connection = await expertCalendar(expertId)
   assert(connection?.credentials.calendarId, 'Expert must connect Google Calendar before appointments can be booked.', 409)
   let items = []

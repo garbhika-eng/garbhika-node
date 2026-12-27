@@ -61,7 +61,7 @@ export async function tickJobs() {
  const coach=await Expert.findOne({isCoach:true,'verification.status':'approved',accepting:true,user:{$in:await User.find({role:'expert',status:'active'}).distinct('_id')}})
  if(coach)for(const m of await Mother.find({coach:null}).limit(100)){m.coach=coach.user;await m.save();await Thread.updateOne({mother:m.user,expert:coach.user},{$max:{closesAt:new Date(Date.now()+365*DAY)}},{upsert:true})}
  for(let i=0;i<25;i++){
-  const job=await Job.findOneAndUpdate({doneAt:null,dueAt:{$lte:now},$or:[{lockedUntil:null},{lockedUntil:{$lt:now}}],$and:[{$or:[{attempts:{$lt:10}},{type:{$in:['meet','meet-delete','document-delete']}}]}]},{$set:{lockedUntil:new Date(Date.now()+MIN)},$inc:{attempts:1}},{new:true,sort:{dueAt:1}})
+  const job=await Job.findOneAndUpdate({doneAt:null,dueAt:{$lte:now},$or:[{lockedUntil:null},{lockedUntil:{$lt:now}}],$and:[{$or:[{attempts:{$lt:10}},{type:{$in:['meet','meet-delete','document-delete']}}]}]},{$set:{lockedUntil:new Date(Date.now()+MIN)},$inc:{attempts:1}},{returnDocument: 'after',sort:{dueAt:1}})
   if(!job)break
   try{await deliver(job);await Job.updateOne({_id:job.id},{$set:{doneAt:new Date()},$unset:{lastError:1}})}catch(e){await Job.updateOne({_id:job.id},{$set:{lastError:e.message,lockedUntil:null,dueAt:new Date(Date.now()+Math.min(3600,30*2**job.attempts)*1000)}})}
  }
@@ -85,7 +85,11 @@ export async function tickJobs() {
   else if(b.status==='confirmed')await Booking.updateOne({_id:b.id,status:'confirmed'},{$set:{status:'in_progress'}})
  }
  await processCredentialReminders({Expert,User,alert})
- for(const b of await Booking.find({status:'completed',endAt:{$lte:new Date(Date.now()-DAY)}}).limit(100))if(!await Note.exists({booking:b.id,status:'published'}))await alert(b.expert,'note.overdue','Session note overdue','Publish the note to release this session’s payout.',{bookingId:b.id},'overdue-note:'+b.id)
+ // Each completed session is looked at once, so older ones never hide newer ones behind the batch size.
+ for(const b of await Booking.find({status:'completed',noteReminderAt:null,endAt:{$lte:new Date(Date.now()-DAY)}}).sort({endAt:1}).limit(100)){
+  if(!await Note.exists({booking:b.id,status:'published'}))await alert(b.expert,'note.overdue','Session note overdue','Publish the note to release this session’s payout.',{bookingId:b.id},'overdue-note:'+b.id)
+  await Booking.updateOne({_id:b.id},{$set:{noteReminderAt:new Date()}},{timestamps:false})
+ }
  for(const m of await Mother.find({renewsAt:{$lte:now},plan:{$ne:'sanctuary'}})){
   const sub=await Subscription.findOne({mother:m.user,status:'active'}).sort({createdAt:-1})
   if(sub?.providerId?.startsWith('mock_')){
@@ -96,9 +100,12 @@ export async function tickJobs() {
  }
  const local=new Date(Date.now()+330*MIN)
  if([1,16].includes(local.getUTCDate())){const day=local.toISOString().slice(0,10),lock=await Job.updateOne({key:'payout-batch:'+day},{$setOnInsert:{type:'payout-batch',dueAt:new Date(),doneAt:new Date()}},{upsert:true});if(lock.upsertedCount)await createPayoutBatches()}
- for(const m of await Mother.find({deletionAt:{$lte:now}}).limit(10)){
+ let erased=0 // at most ten a round; ones still waiting on a booking must not block the rest
+ for(const m of await Mother.find({deletionAt:{$lte:now}}).limit(500)){
+  if(erased>=10)break
   const upcoming=await Booking.exists({mother:m.user,status:{$in:['confirmed','in_progress','held','requested','proposed']}})
   if(upcoming)continue // Resolve bookings/refunds before erasure.
+  erased++
   await transaction(async session=>{
     const claim=await Mother.updateOne({_id:m.id,deletionAt:{$lte:now}},{$inc:{bookingLockVersion:1}},{session})
     if(!claim.matchedCount)return

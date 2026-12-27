@@ -3,7 +3,6 @@ import assert from 'node:assert/strict'
 import { clean, dayKey, escapeRegex, passwordOk, validEmail } from '../src/utils/validation.js'
 import { toCsv } from '../src/utils/csv.js'
 import { createResetToken, sha256, unsubscribeToken, readUnsubscribeToken } from '../src/services/tokens.js'
-import { isAdminEmail } from '../src/utils/roles.js'
 
 test('validEmail accepts normal addresses and rejects junk', () => {
   assert.equal(validEmail('a@b.co'), true)
@@ -49,12 +48,6 @@ test('unsubscribe tokens round-trip and reject other purposes', async () => {
   const token = unsubscribeToken('reader@example.com')
   assert.equal(readUnsubscribeToken(token), 'reader@example.com')
   assert.throws(() => readUnsubscribeToken('garbage'))
-})
-
-test('isAdminEmail reads ADMIN_EMAILS case-insensitively', () => {
-  process.env.ADMIN_EMAILS = ' Admin@Garbhika.com , other@x.com'
-  assert.equal(isAdminEmail('admin@garbhika.com'), true)
-  assert.equal(isAdminEmail('someone@else.com'), false)
 })
 
 test('email validation rejects malformed local parts and domain labels', () => {

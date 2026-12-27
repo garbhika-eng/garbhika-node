@@ -13,13 +13,14 @@ import AuditLog from '../src/models/AuditLog.js'
 import * as M from '../src/care/models.js'
 import { encrypt } from '../src/care/security.js'
 import { createBooking } from '../src/care/booking.js'
+import { ACCESS_CLAIMS } from '../src/services/tokens.js'
 
 let db, app, mother, expert, other, admin, owner, service, otherService, ip = 0
 const originalFetch = global.fetch
 const HOUR = 3600000, DAY = 24 * HOUR
 const day = n => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(Date.now() + n * DAY))
 const at = (n, time) => `${day(n)}T${time}:00+05:30`
-const token = u => jwt.sign({ sub: u.id, purpose: 'access', version: u.tokenVersion || 0 }, process.env.JWT_SECRET, { expiresIn: '15m' })
+const token = u => jwt.sign({ sub: u.id, purpose: 'access', version: u.tokenVersion || 0 }, process.env.JWT_SECRET, { expiresIn: '15m', ...ACCESS_CLAIMS })
 const nextIp = () => `10.0.${Math.floor(ip / 250)}.${(ip++ % 250) + 1}`
 const as = (u, method, path) => request(app)[method]('/api' + path).set('Authorization', 'Bearer ' + token(u)).set('X-Forwarded-For', nextIp())
 const fresh = u => User.findById(u.id)

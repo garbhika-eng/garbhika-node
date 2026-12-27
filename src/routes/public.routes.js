@@ -1,13 +1,10 @@
 import { Router } from 'express'
 import Inquiry, { subjects } from '../models/Inquiry.js'
-import Booking, { interests as allowedInterests, timeSlots, activeStatuses } from '../models/Booking.js'
+import Booking, { timeSlots, activeStatuses } from '../models/Booking.js'
 import Subscriber from '../models/Subscriber.js'
 import CommunityMember from '../models/CommunityMember.js'
-import { requireAuth, requireRole } from '../middleware/auth.js'
-import { requireMotherBookingProfile } from '../care/mother-profile.js'
 import { assert, clean, dayKey, validEmail } from '../utils/validation.js'
 import { notifySubmission } from '../services/email.js'
-import { sendBookingReceived } from '../services/bookingMail.js'
 import { readUnsubscribeToken } from '../services/tokens.js'
 
 const router = Router()
@@ -43,7 +40,7 @@ router.get('/bookings/availability', async (req, res) => {
 router.post('/newsletter/subscribe', async (req, res) => {
   const email = clean(req.body.email).toLowerCase()
   assert(validEmail(email), 'Please enter a valid email address.')
-  const subscriber = await Subscriber.findOneAndUpdate({ email }, { $setOnInsert: { email, active: true } }, { upsert: true, new: true })
+  const subscriber = await Subscriber.findOneAndUpdate({ email }, { $setOnInsert: { email, active: true } }, { upsert: true, returnDocument: 'after' })
   res.status(201).json({ id: subscriber.id, subscribedAt: subscriber.updatedAt })
 })
 
@@ -62,7 +59,7 @@ router.get('/newsletter/unsubscribe', async (req, res) => {
 router.post('/community/join', async (req, res) => {
   const email = clean(req.body.email).toLowerCase()
   assert(validEmail(email), 'Please enter a valid email address.')
-  const member = await CommunityMember.findOneAndUpdate({ email }, { $setOnInsert: { email, active: true } }, { upsert: true, new: true })
+  const member = await CommunityMember.findOneAndUpdate({ email }, { $setOnInsert: { email, active: true } }, { upsert: true, returnDocument: 'after' })
   res.status(201).json({ id: member.id, joinedAt: member.updatedAt })
 })
 

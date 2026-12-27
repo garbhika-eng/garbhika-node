@@ -8,6 +8,7 @@ import User from '../src/models/User.js'
 import Booking from '../src/models/Booking.js'
 import { provisionAdmin } from '../src/services/admin.js'
 import { developmentBypass } from '../src/services/verification.js'
+import { totpAt, currentStep } from '../src/services/totp.js'
 let db, app, customer, admin, code, resetToken
 const realFetch = global.fetch
 const signup = {
@@ -47,8 +48,10 @@ before(
   },
   { timeout: 180000 },
 )
-beforeEach(() => {
+beforeEach(async () => {
   app = createApp()
+  // Request limits now live in the database, so each test starts with empty counters.
+  await mongoose.connection.collection('ratecounters').deleteMany({})
 })
 after(async () => {
   global.fetch = realFetch
@@ -72,18 +75,15 @@ test('development signup, profile, customer/admin separation and session revocat
   assert.equal(confirmed.status, 200)
   assert.equal(confirmed.body.user.emailVerified, true)
   customer = confirmed.body.token
-  assert.equal(
-    (await request(app).post('/api/auth/register').send(signup)).status,
-    409,
-  )
-  assert.equal(
-    (
-      await request(app)
-        .post('/api/auth/register')
-        .send({ ...signup, email: process.env.ADMIN_EMAIL })
-    ).status,
-    409,
-  )
+  // A taken address (and the admin's) is answered like a new one, and nothing is created or changed.
+  const before = await User.countDocuments()
+  for (const email of [signup.email, process.env.ADMIN_EMAIL]) {
+    const again = await request(app).post('/api/auth/register').send({ ...signup, email })
+    assert.equal(again.status, 201)
+    assert.equal(again.body.verificationRequired, true)
+    assert.equal(again.body.token, undefined)
+  }
+  assert.equal(await User.countDocuments(), before)
   assert.equal(
     (
       await request(app)
@@ -398,9 +398,18 @@ test('customer booking ownership and actual admin data tabs', async () => {
     .get('/api/me/bookings')
     .set('Authorization', `Bearer ${token}`)
   assert.equal(mine.body.bookings.length, 0)
-  const a = await request(app)
+  // This runs with NODE_ENV=production, where administrators must also use an authenticator app
+  // (and, as at server start-up, the health-data key must be set because the app secret is encrypted with it).
+  process.env.HEALTH_DATA_KEY ||= 'ab'.repeat(32)
+  const first = await request(app)
     .post('/api/auth/admin/login')
     .send({ username: 'owner', password: 'RotatedAdmin123!' })
+  assert.equal(first.body.mfaRequired, true)
+  assert.equal(first.body.token, undefined)
+  const setup = await request(app).post('/api/auth/mfa/enroll/start').send({ challenge: first.body.challenge })
+  const a = await request(app).post('/api/auth/mfa/enroll/confirm')
+    .send({ challenge: first.body.challenge, code: totpAt(setup.body.secret, currentStep()) })
+  assert.equal(a.status, 200, JSON.stringify(a.body))
   for (const path of [
     'stats',
     'bookings',

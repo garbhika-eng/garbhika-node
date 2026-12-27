@@ -3,6 +3,8 @@ import jwt from 'jsonwebtoken'
 import User from '../models/User.js'
 import { assert } from '../utils/validation.js'
 import { sendMail } from './email.js'
+import { verifyToken } from './tokens.js'
+import { limitFor } from '../config/limits.js'
 export const developmentBypass = () =>
   process.env.NODE_ENV === 'development' &&
   process.env.OTP_DEV_BYPASS === 'true'
@@ -24,7 +26,7 @@ export const challengeFor = (user) =>
 export function readChallenge(token) {
   let payload
   try {
-    payload = jwt.verify(token, process.env.JWT_SECRET)
+    payload = verifyToken(token)
   } catch {
     assert(
       false,
@@ -39,14 +41,16 @@ export function readChallenge(token) {
   )
   return payload
 }
+export const tooManyCodes = ({ limit, windowMs }) =>
+  `Please wait 60 seconds between codes. Maximum ${limit} codes in ${Math.ceil(windowMs / 60000)} minutes.`
 export async function issueOtp(user) {
-  const now = new Date(),
+  const now = new Date(), codes = limitFor('code-send'),
     code = developmentBypass() ? DEV_OTP : String(randomInt(100000, 1000000))
   const fresh = {
     $or: [
       { otpWindow: { $exists: false } },
       { otpWindow: null },
-      { otpWindow: { $lte: new Date(+now - 3600000) } },
+      { otpWindow: { $lte: new Date(+now - codes.windowMs) } },
     ],
   }
   await User.updateOne(
@@ -56,7 +60,7 @@ export async function issueOtp(user) {
   const claimed = await User.findOneAndUpdate(
     {
       _id: user.id,
-      otpSendCount: { $lt: 5 },
+      otpSendCount: { $lt: codes.limit },
       $or: [
         { otpSentAt: { $exists: false } },
         { otpSentAt: null },
@@ -72,13 +76,9 @@ export async function issueOtp(user) {
       },
       $inc: { otpSendCount: 1 },
     },
-    { new: true },
+    { returnDocument: 'after' },
   )
-  assert(
-    claimed,
-    'Please wait 60 seconds between codes. Maximum 5 codes per hour.',
-    429,
-  )
+  assert(claimed, tooManyCodes(codes), 429, 60)
   if (developmentBypass())
     return {
       devBypassAvailable: true,

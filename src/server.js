@@ -1,4 +1,12 @@
 import 'dotenv/config'
+import mongoose from 'mongoose'
+import { LoginThrottle } from './services/login-throttle.js'
+import { RateCounter } from './services/limit-store.js'
+import { checkLimitSettings } from './config/limits.js'
+import { SignupDecoy } from './services/signup-decoy.js'
+import { SecurityEvent } from './services/security-log.js'
+import { configurationWarnings } from './config/security-checks.js'
+import { Refresh } from './care/models.js'
 import { loadHealthKey } from './care/storage.js'
 import { attachRealtime } from './care/realtime.js'
 import { startJobs } from './care/jobs.js'
@@ -41,6 +49,9 @@ async function start() {
     if (process.env.AWS_S3_BUCKET && !process.env.AWS_KMS_KEY_ID)
       throw new Error('Production private S3 storage requires AWS_KMS_KEY_ID.')
   }
+  // A mistyped limit must stop the start, not quietly fall back to another number.
+  for (const unknown of checkLimitSettings()) logger.warn(`${unknown} is not a known limit and has no effect.`)
+  for (const warning of configurationWarnings()) logger.warn(warning)
   await loadHealthKey()
   if (process.env.NODE_ENV === 'production' && !/^[a-fA-F0-9]{64}$/.test(process.env.HEALTH_DATA_KEY || ''))
     throw new Error('Production health-data encryption key is unavailable or invalid.')
@@ -60,16 +71,28 @@ async function start() {
   // Build the staff username unique index before enabling staff account creation.
   await User.createIndexes()
   await Booking.createIndexes()
+  await LoginThrottle.createIndexes()
+  await RateCounter.createIndexes()
+  await SignupDecoy.createIndexes()
+  await SecurityEvent.createIndexes()
+  await Refresh.createIndexes()
   await provisionAdmin()
   const stopJobs = await startJobs()
-  const server = createApp().listen(port, () =>
+  // Set HOST=127.0.0.1 behind a reverse proxy on the same machine so the port is not reachable from outside.
+  const host = process.env.HOST
+  const server = createApp().listen(...(host ? [port, host] : [port]), () =>
     logger.info(`Garbhika API running on port ${port}`),
   )
-  await attachRealtime(server)
+  // Slow or stalled clients are cut off instead of holding connections open.
+  server.headersTimeout = 30000
+  server.requestTimeout = 120000
+  server.keepAliveTimeout = 65000
+  const realtime = await attachRealtime(server)
   const shutdown = (signal) => {
     logger.info(`${signal} received, shutting down`)
     stopJobs()
-    server.close(() => process.exit(0))
+    // Also ends live connections, which would otherwise hold the server open; requests in progress finish first.
+    realtime.close(() => mongoose.disconnect().finally(() => process.exit(0)))
     setTimeout(() => process.exit(1), 10000).unref()
   }
   process.on('SIGINT', () => shutdown('SIGINT'))

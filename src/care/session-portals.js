@@ -10,6 +10,9 @@ export function portalForRequest(req) {
  const portal=req.get('x-garbhika-portal')
  return ['mother','expert','admin'].includes(portal)?portal:'mother'
 }
+// COOKIE_SAMESITE=none is required when the frontend and API live on different sites (it forces Secure).
+const sameSite=()=>{const v=String(process.env.COOKIE_SAMESITE||'lax').toLowerCase();return ['lax','strict','none'].includes(v)?v:'lax'}
+export const cookieOptions=()=>`Path=/api/auth; HttpOnly; SameSite=${sameSite()[0].toUpperCase()+sameSite().slice(1)}; ${process.env.NODE_ENV==='production'||sameSite()==='none'?'Secure; ':''}`
 export const refreshCookieName=portal=>'garbhika_refresh_'+portal
 export function readRefreshCookie(req,portal=portalForRequest(req)) {
  const prefix=refreshCookieName(portal)+'='

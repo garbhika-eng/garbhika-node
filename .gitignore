@@ -14,7 +14,6 @@ out/
 .env
 .env.*
 !.env.example
-.env.example
 
 # Logs
 logs/
@@ -45,3 +44,13 @@ uploads/
 # Deployment folders
 .vercel/
 .netlify/
+
+# Database dumps, backups and keys
+backups/
+*.archive
+*.archive.gz
+*.gpg
+*.age
+*.pem
+*.key
+*.p12

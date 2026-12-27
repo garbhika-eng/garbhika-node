@@ -1,5 +1,9 @@
 import { assert } from '../utils/validation.js'
 export const paymentMock=()=>process.env.NODE_ENV==='development'&&process.env.CARE_MOCK_PAYMENTS==='true'
+export const paymentsConfigured=()=>Boolean(process.env.RAZORPAY_KEY_ID&&process.env.RAZORPAY_KEY_SECRET)
+// Without payment keys a paid session would be confirmed with nothing collected. The live site refuses that
+// unless UNPAID_BOOKINGS=allow; elsewhere it is refused only with UNPAID_BOOKINGS=block.
+export const unpaidBlocked=()=>!paymentsConfigured()&&(process.env.UNPAID_BOOKINGS==='block'||(process.env.UNPAID_BOOKINGS!=='allow'&&process.env.NODE_ENV==='production'))
 export async function razor(path,body,method='POST',idempotency) {
   assert(process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET,'Configure Razorpay keys on the backend.',503)
   const response=await fetch(`https://api.razorpay.com/v1${path}`,{method,signal:AbortSignal.timeout(15000),headers:{Authorization:'Basic '+Buffer.from(process.env.RAZORPAY_KEY_ID+':'+process.env.RAZORPAY_KEY_SECRET).toString('base64'),'Content-Type':'application/json',...(idempotency?{'X-Refund-Idempotency':idempotency}:{})},...(body?{body:JSON.stringify(body)}:{})})

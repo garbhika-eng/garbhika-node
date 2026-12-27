@@ -1,4 +1,4 @@
-import {DAY,istDate,validDate} from './policy.js'
+import {DAY,istDate} from './policy.js'
 import {assert} from '../utils/validation.js'
 const fail=message=>assert(false,message)
 export function normalizeSchedule(input,prior={}){

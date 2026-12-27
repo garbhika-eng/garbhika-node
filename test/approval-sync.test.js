@@ -10,6 +10,7 @@ import User from '../src/models/User.js'
 import AuditLog from '../src/models/AuditLog.js'
 import { Expert, Service, Availability, Notification, Job } from '../src/care/models.js'
 import {completeFields} from './complete-profile.js'
+import { ACCESS_CLAIMS } from '../src/services/tokens.js'
 const profile=()=>({...completeFields('100000000000000000000009'),verification:{status:'approved',documentPolicyVersion:2,documents:['identity','degree','registration','insurance'].map(kind=>({kind,status:'verified',expiresOn:'2099-12-31'}))},accepting:true})
 const service={title:'Prenatal consultation',type:'guidance',active:true,durationMin:45,priceInr:1200}
 const hours={weekly:[{dow:1,start:'09:00',end:'17:00'}],allowInstant:true,allowRequests:true}
@@ -53,7 +54,7 @@ test('approval reaches expert existing session; customer visibility follows serv
  t.mock.method(Availability,'find',()=>query([{...hours,expert:expert.id,allowInstant:false}]))
  t.mock.method(Availability,'findOne',()=>query({...hours,allowInstant:false}))
  t.mock.method(AuditLog,'create',async()=>({}));t.mock.method(Notification,'create',async()=>({id:'notice'}));t.mock.method(Job,'updateOne',async()=>({}))
- const token=u=>jwt.sign({sub:u.id,purpose:'access',version:0},process.env.JWT_SECRET)
+ const token=u=>jwt.sign({sub:u.id,purpose:'access',version:0},process.env.JWT_SECRET, ACCESS_CLAIMS)
  const app=createApp(),expertToken=token(expert),get=path=>request(app).get('/api'+path).set('Authorization','Bearer '+expertToken)
  assert.equal((await get('/expert/profile/booking-readiness')).body.approved,false)
  const approval=await request(app).patch('/api/admin/experts/'+e.id+'/verification').set('Authorization','Bearer '+token(admin)).send({status:'approved',checks:[true,true,true,true,true]})

@@ -1,4 +1,5 @@
 import {profileCompletion,assertCompleteProfile,incompleteProfileError} from './profile-completion.js'
+import { guardPassword } from '../services/login-throttle.js'
 import {resolveUser} from '../middleware/auth.js'
 import { newMeeting, retireMeeting } from './booking-meet.js'
 import { googleBusy, hasMeetCalendar } from './google.js'
@@ -7,29 +8,30 @@ import {applicationChecklist} from './onboarding.js'
 import {scheduledOn,scheduleLabel} from './schedules.js'
 import {bookingReadiness} from './bookability.js'
 import {hasAdminPermission} from '../services/admin-permissions.js'
-import {credentialBlock,requiredCredentials,applicationDocumentSpecs,matchesApplicationDocument,expertServiceTypes} from './credentials.js'
+import {credentialBlock,applicationDocumentSpecs,matchesApplicationDocument,expertServiceTypes} from './credentials.js'
 import {loadCarePolicy} from './configuration.js'
 import { Router } from 'express'
-import { emitUser } from './realtime.js'
+import { emitUser, disconnectUser } from './realtime.js'
+import { assertNewPassword } from '../services/passwords.js'
+import { securityEvent } from '../services/security-log.js'
+import { accountLimit } from '../middleware/limits.js'
 import mongoose from 'mongoose'
-import { randomBytes } from 'node:crypto'
 import User from '../models/User.js'
 import { challengeFor, developmentBypass, issueOtp } from '../services/verification.js'
 import Booking from '../models/Booking.js'
 import Inquiry from '../models/Inquiry.js'
-import Subscriber from '../models/Subscriber.js'
-import CommunityMember from '../models/CommunityMember.js'
 import AuditLog from '../models/AuditLog.js'
-import { requireAuth,requireRole,requireExpertWorkspaceRead,requireWritableWorkspace,isReadOnlyExpert,requireAdminAccess } from '../middleware/auth.js'
+import { requireAuth,requireRole,requireExpertWorkspaceRead,requireWritableWorkspace,isReadOnlyExpert,requireAdminAccess,requireRecentAuth,assertRecentAuth } from '../middleware/auth.js'
 import { assert,clean,passwordOk,validEmail,safeUser } from '../utils/validation.js'
-import { Mother,Expert,Service,Availability,Note,Task,TaskCheck,Journal,Thread,Message,Group,Review,Subscription,Payout,Notification,AccessLog,Settings,CareTemplate,Document,GroupRegistration } from './models.js'
+import { Refresh,Mother,Expert,Service,Availability,Note,Task,TaskCheck,Journal,Thread,Message,Group,Review,Subscription,Payout,Notification,AccessLog,Settings,CareTemplate,Document,GroupRegistration } from './models.js'
 import { encrypt,decrypt } from './security.js'
 import { isMother,isAdmin,plans,services,redFlags,DAY,HOUR,MIN,istDate,pregnancy,payoutFor,validDate } from './policy.js'
 import { motherFor,createBooking,slotsFor,availabilityFor,confirmRequest,cancelBooking,refundBooking,transaction,alert,both,checkSlot,onConfirmed,lockParticipants,bookingDay,findCoach,activeExpertIds,completeSession,upcomingFor,notifySessions,sessionSummary,recalculateRating } from './booking.js'
 import { createSubscription,mockPayment } from './payments.js'
 import { paymentMock,razor } from './integrations.js'
 import { joinToken } from './video.js'
-import { sharedHealth,notesFor,healthAccess } from './health.js'
+import { notesFor } from './health.js'
+import { answerAsNewSignup } from '../services/signup-decoy.js'
 const router=Router()
 const auth=[requireAuth],mother=[requireAuth,requireRole('mother')],expert=[requireAuth,requireRole('expert')],admin=[requireAuth,requireAdminAccess]
 const expertRead=[requireAuth,requireExpertWorkspaceRead]
@@ -56,9 +58,14 @@ router.post('/expert/apply',async(req,res)=>{
  const email=clean(b.email).toLowerCase()
  const existing=await User.findOne({email}).select('+passwordHash')
  const duplicate='An account with this email already exists. Sign in to continue if you already started an expert application.'
- if(existing) {
-   assert(existing.role==='expert' && existing.status==='pending' && !await Expert.exists({user:existing.id}) && await existing.verifyPassword(b.password),duplicate,409)
- }
+ // Only an application that was started and not finished can be taken up again, with its own password.
+ let resume=false
+ if(existing?.role==='expert' && existing.status==='pending' && !await Expert.exists({user:existing.id}))
+   resume=await guardPassword(req,'user:'+email,()=>existing.verifyPassword(b.password)).catch(error=>{if(error.status===429)return false;throw error})
+ if(!resume)await assertNewPassword(b.password,{context:[email,clean(b.name)]})
+ // Any other existing account is answered like a new one, so this form does not reveal who is registered.
+ const taken=()=>answerAsNewSignup(res,{email,password:b.password,failedMessage:'Your details are saved, but the verification email could not be sent. Use Resend code to try again.'})
+ if(existing&&!resume)return taken()
  const passwordHash=existing?null:await User.hashPassword(b.password)
  const defaults=(await Settings.findOne({key:'bookingDefaults'}))?.value||{}
  const commissionPct=Number((await Settings.findOne({key:'defaultCommissionPct'}))?.value??20)
@@ -69,7 +76,8 @@ router.post('/expert/apply',async(req,res)=>{
    await Expert.create([{user:account.id,serviceTypes:[...new Set(b.serviceTypes)],verification:{documentPolicyVersion:3,status:'draft'},headline:clean(b.headline),bio:clean(b.bio),city:clean(b.city),languages:b.languages.map(clean),registration:clean(b.registration),yearsExp:Number(b.yearsExp),commissionPct}],{session})
    await Availability.updateOne({expert:account.id},{$setOnInsert:{...defaults,expert:account.id}},{upsert:true,session,setDefaultsOnInsert:true})
    return account
- })
+ }).catch(error=>{if(!existing&&error.code===11000)return null;throw error})
+ if(!user)return taken()
  try {
    await alert(user.id,'expert.application','Expert application started','Your account is set up. Upload the required documents and submit your application.',{},'application-started:'+user.id)
    for(const adminUser of await User.find({role:{$in:['admin','superadmin']},status:'active'})) await alert(adminUser.id,'expert.application','New expert application started',user.name+' has started an application.',{},'application-started:'+user.id+':'+adminUser.id)
@@ -102,19 +110,21 @@ router.put('/me/care-profile',...mother,async(req,res)=>{
  if(JSON.stringify(prior)!==JSON.stringify(next))m.consentHistory.push({at:new Date(),before:prior,after:next,version:'2026-10-18'})
  m.consents=next;m.stage=b.stage;m.dueDate=validDate(b.dueDate)?b.dueDate:undefined;m.lmpDate=validDate(b.lmpDate)?b.lmpDate:undefined;m.babyDob=validDate(b.babyDob)?b.babyDob:undefined;m.firstPregnancy=b.firstPregnancy===true
  m.language=clean(b.language).slice(0,80)||'English';m.interests=Array.isArray(b.interests)?b.interests.slice(0,7).map(x=>clean(x).slice(0,80)):[]
+ // nosemgrep -- reviewed: keys come from a fixed list
  if(b.medical){const medical={};for(const k of ['obName','hospital','bloodGroup','conditions','allergies','emergencyContact'])medical[k]=String(b.medical[k]||'').slice(0,1000);m.medicalCipher=encrypt(medical)}
  if(!m.coach){const coach=await findCoach();m.coach=coach?.user}
  await m.save();req.user.profile={...req.user.profile.toObject(),stage:b.stage==='pregnant'?'Pregnant':b.stage==='postpartum'?'Postpartum':'Planning pregnancy',dueDate:b.dueDate||'',services:m.interests,language:m.language,completed:true};await req.user.save()
  if(m.coach)await Thread.updateOne({mother:req.user.id,expert:m.coach},{$max:{closesAt:new Date(Date.now()+365*DAY)}},{upsert:true})
  res.json({profile:m,user:{...safeUser(req.user),bookingProfileComplete:true}})
 })
-router.get('/me/export',...mother,async(req,res)=>{
+router.get('/me/export',...mother,accountLimit('export'),async(req,res)=>{
+ securityEvent(req,'data.export',{actor:req.user})
  const m=await motherFor(req.user),full=await Mother.findById(m.id).select('+medicalCipher');res.json({user:safeUser(req.user),profile:{...m.toObject(),medical:decrypt(full.medicalCipher,{})},bookings:await Booking.find({mother:req.user.id}),journal:(await Journal.find({mother:req.user.id}).select('+noteCipher')).map(j=>({...j.toObject(),note:decrypt(j.noteCipher,''),noteCipher:undefined})),notes:await notesFor(req.user,req.user.id),messages:await (async()=>{const threads=await Thread.find({mother:req.user.id}).distinct('_id');return (await Message.find({thread:{$in:threads}}).select('+bodyCipher')).map(x=>({...x.toObject(),body:decrypt(x.bodyCipher,''),bodyCipher:undefined}))})(),notifications:await Notification.find({user:req.user.id}).select('-payload'),reviews:await Review.find({mother:req.user.id}),documents:await Document.find({owner:req.user.id}).select('name mime size createdAt')})
 })
 router.post('/me/delete-account',...mother,async(req,res)=>{const m=await motherFor(req.user);assert(req.body.confirm==='DELETE','Type DELETE to schedule deletion.');m.deletionAt=new Date(Date.now()+30*DAY);await m.save();await alert(req.user.id,'account.deletion','Deletion requested','Your account will be erased after 30 days. You can cancel this request in Profile.');res.json({deletionAt:m.deletionAt})})
 router.post('/me/cancel-deletion',...mother,async(req,res)=>{await Mother.updateOne({user:req.user.id},{$unset:{deletionAt:1}});res.json({ok:true})})
 router.get('/me/notifications',...auth,async(req,res)=>list(res,Notification,{user:req.user.id},req))
-router.patch('/me/notifications/:id',...auth,async(req,res)=>{await Notification.updateOne({_id:id(req.params.id),user:req.user.id},{$set:{readAt:new Date()}});res.json({ok:true})})
+router.patch('/me/notifications/:id',...auth,async(req,res)=>{const r=await Notification.updateOne({_id:id(req.params.id),user:req.user.id},{$set:{readAt:new Date()}});assert(r.matchedCount,'Notification not found.',404);res.json({ok:true})})
 const OPEN=['held','confirmed','in_progress'],ASKING=['requested','proposed']
 // Which sessions each dashboard tab shows. A session whose end time has passed is history, whatever its status.
 function bookingView(view){
@@ -130,7 +140,7 @@ function bookingView(view){
 router.get('/care/bookings',...auth,async(req,res)=>{
  assert(isMother(req.user)||req.user.role==='expert'||isAdmin(req.user),'This role cannot access bookings.',403)
  const filter=isMother(req.user)?{$or:[{mother:req.user.id},{user:req.user.id}]}:req.user.role==='expert'?{expert:req.user.id}:{}
- if(req.query.status)filter.status=req.query.status
+ if(req.query.status)filter.status=String(req.query.status)
  const readOnly=isReadOnlyExpert(req.user),view=bookingView(req.query.view),query={...filter,$and:[view.filter]}
  const p=page(req),q=Booking.find(query).populate([{path:'service'},{path:'mother',select:'name'},{path:'expert',select:'name'}]).select(readOnly?'name mother service startAt endAt preferredDate status createdBy request.date request.window request.expiresAt payment.kind payment.amount payment.status payment.captured':'-request.noteCipher +intakeCipher').sort(view.sort).skip((p.page-1)*p.limit).limit(p.limit)
  const items=await q
@@ -141,10 +151,10 @@ router.get('/care/bookings',...auth,async(req,res)=>{
  if(req.query.summary){const count=name=>Booking.countDocuments({...filter,$and:[bookingView(name).filter]});const [today,requests,unfinished]=await Promise.all([count('today'),count('requests'),count('unfinished')]);summary={today,requests,unfinished}}
  res.json({items:items.map(b=>{const value=b.toObject();if(readOnly)return value;value.reason=b.intakeCipher&&!isAdmin(req.user)?decrypt(b.intakeCipher,''):'';delete value.intakeCipher;if(isAdmin(req.user)&&value.meeting)delete value.meeting.url;value.reviewed=reviewed.has(b.id);value.noteStatus=notes.get(b.id)||null;return value}),...p,total:await Booking.countDocuments(query),...(summary?{summary}:{})})
 })
-router.post('/bookings',...mother,async(req,res)=>{const booking=await createBooking(req.user,req.body);res.status(201).json({booking,keyId:process.env.RAZORPAY_KEY_ID,mock:paymentMock()})})
+router.post('/bookings',...mother,accountLimit('booking-create'),async(req,res)=>{const booking=await createBooking(req.user,req.body);res.status(201).json({booking,keyId:process.env.RAZORPAY_KEY_ID,mock:paymentMock()})})
 router.post('/bookings/:id/mock-payment',...auth,async(req,res)=>{assert(isMother(req.user)||isAdmin(req.user),'Payment access denied.',403);const b=await ownBooking(req);res.json({booking:await mockPayment(b)})})
-router.post('/bookings/:id/cancel',...auth,requireWritableWorkspace,async(req,res)=>{const b=await ownBooking(req);if(!b.mode){assert(isMother(req.user)&&['requested','confirmed'].includes(b.status),'Booking cannot be cancelled.');b.status='cancelled';await b.save();return res.json({booking:b})}assert(isMother(req.user)||req.user.role==='expert','Use the admin refund action.',403);res.json({booking:await cancelBooking(b,req.user.role==='expert'?'expert':'mother',req.body.reason)})})
-router.patch('/me/bookings/:id/cancel',...mother,async(req,res)=>{const b=await ownBooking(req);if(b.mode)return res.json({booking:await cancelBooking(b,'mother',req.body.reason||'Cancelled by mother')});assert(b.status==='requested'||b.status==='confirmed','Booking cannot be cancelled.');b.status='cancelled';await b.save();res.json({booking:b})})
+router.post('/bookings/:id/cancel',...auth,requireWritableWorkspace,accountLimit('booking-cancel'),async(req,res)=>{const b=await ownBooking(req);if(!b.mode){assert(isMother(req.user)&&['requested','confirmed'].includes(b.status),'Booking cannot be cancelled.');b.status='cancelled';await b.save();return res.json({booking:b})}assert(isMother(req.user)||req.user.role==='expert','Use the admin refund action.',403);res.json({booking:await cancelBooking(b,req.user.role==='expert'?'expert':'mother',req.body.reason)})})
+router.patch('/me/bookings/:id/cancel',...mother,accountLimit('booking-cancel'),async(req,res)=>{const b=await ownBooking(req);if(b.mode)return res.json({booking:await cancelBooking(b,'mother',req.body.reason||'Cancelled by mother')});assert(b.status==='requested'||b.status==='confirmed','Booking cannot be cancelled.');b.status='cancelled';await b.save();res.json({booking:b})})
 router.post('/bookings/:id/reschedule',...mother,async(req,res)=>{
  const b=await ownBooking(req);assert(b.status==='confirmed'&&!b.rescheduled&&+b.startAt-Date.now()>=12*HOUR,'One free reschedule is allowed at least 12 hours before start.')
  const service = await Service.findById(b.service)
@@ -159,7 +169,7 @@ router.post('/bookings/:id/reschedule',...mother,async(req,res)=>{
    }, { ...retireMeeting(b), $set: {
      startAt: slot.startAt, endAt: slot.endAt, preferredDate: slot.startAt, dateKey: slot.dateKey, timeSlot: slot.timeSlot,
      reservedMinutes: slot.reservedMinutes, rescheduled: true, meeting: newMeeting('rescheduled'),
-   } }, { new: true,session })
+   } }, { returnDocument: 'after',session })
    } catch (error) { slotWriteError(error) }
  })
  assert(updated, 'Booking changed.', 409)
@@ -175,7 +185,7 @@ router.post('/bookings/:id/propose',...expert,async(req,res)=>{
  b.proposals=req.body.slots;b.status='proposed';b.request.expiresAt=new Date(Date.now()+DAY);await b.save();await alert(b.mother,'booking.proposed','New session times proposed','Choose one of the proposed times in Sessions within 24 hours.',{bookingId:b.id});res.json({booking:b})
 })
 router.post('/bookings/:id/choose',...mother,async(req,res)=>{const b=await ownBooking(req);assert(b.status==='proposed'&&b.proposals.some(x=>+x===+new Date(req.body.startAt)),'Choose one of the proposed slots.');res.json({booking:await confirmRequest(b,req.body.startAt,{chosenByMother:true})})})
-router.post('/bookings/:id/decline',...expert,async(req,res)=>{const b=await ownBooking(req);assert(['requested','proposed'].includes(b.status),'Request is no longer open.',409);assert(clean(req.body.reason).length>=3,'A decline reason is required.');b.status='declined';b.cancel={by:'expert',at:new Date(),reason:clean(req.body.reason)};b.payment.refundFraction=1;await b.save();await refundBooking(b,1);await both(b,'booking.declined','Session request declined');res.json({booking:b})})
+router.post('/bookings/:id/decline',...expert,async(req,res)=>{const b=await ownBooking(req);assert(['requested','proposed'].includes(b.status),'Request is no longer open.',409);assert(clean(req.body.reason).length>=3,'A decline reason is required.');b.status='declined';b.cancel={by:'expert',at:new Date(),reason:clean(req.body.reason).slice(0,1000)};b.payment.refundFraction=1;await b.save();await refundBooking(b,1);await both(b,'booking.declined','Session request declined');res.json({booking:b})})
 router.post('/bookings/:id/complete-meet', ...expert, async (req, res) => {
   const booking = await completeSession({ _id: id(req.params.id), expert: req.user.id })
   assert(booking, 'A session can be marked complete once its end time has passed.', 409)
@@ -227,10 +237,10 @@ router.put('/expert/profile',...expert,async(req,res)=>{
  await e.save();res.json({profile:e,completion:profileCompletion(e)})
 })
 router.post('/expert/services',...expert,async(req,res)=>{
- const e=await Expert.findOne({user:req.user.id});assert(e.verification.status==='approved','Only verified experts can do this.',403)
+ const e=await Expert.findOne({user:req.user.id});assert(e?.verification?.status==='approved','Only verified experts can do this.',403)
  const b=req.body;assert(services.includes(b.type)&&(!e.serviceTypes?.length||e.serviceTypes.includes(b.type)),'You can offer only the services you were verified for.',403);assert(clean(b.title)&&Number.isInteger(Number(b.durationMin))&&b.durationMin>=15&&b.durationMin<=120&&b.priceInr>=500&&b.priceInr<=3000,'Service must have a title, duration 15–120 min and price ₹500–₹3,000.')
  const fields={type:b.type,title:clean(b.title),durationMin:Number(b.durationMin),priceInr:Number(b.priceInr),active:b.active!==false}
- const s=b.id?await Service.findOneAndUpdate({_id:id(b.id),expert:req.user.id},{$set:fields},{new:true,runValidators:true}):await Service.create({expert:req.user.id,...fields});assert(s,'Service not found.',404);res.json({service:s})
+ const s=b.id?await Service.findOneAndUpdate({_id:id(b.id),expert:req.user.id},{$set:fields},{returnDocument: 'after',runValidators:true}):await Service.create({expert:req.user.id,...fields});assert(s,'Service not found.',404);res.json({service:s})
 })
 // A service that was ever booked is kept (hidden) so past sessions still show what they were.
 router.delete('/expert/services/:id',...expert,async(req,res)=>{
@@ -252,7 +262,7 @@ router.put('/expert/availability',...expert,async(req,res)=>{
  for(const block of [...b.weekly,...(b.overrides||[])]){assert(block.closed||time(block.start)&&time(block.end)&&block.start<block.end,'Invalid availability hours.');assert(block.date?validDate(block.date):Number.isInteger(block.dow)&&block.dow>=0&&block.dow<=6,'Invalid day.')}
  for(const [key,min,max] of [['bufferMin',0,120],['minNoticeH',0,168],['windowDays',1,90],['maxPerDay',1,24]])assert(Number.isInteger(Number(b[key]))&&b[key]>=min&&b[key]<=max,`Invalid ${key}.`)
  const value={weekly:b.weekly,overrides:b.overrides||[],bufferMin:Number(b.bufferMin),minNoticeH:Number(b.minNoticeH),windowDays:Number(b.windowDays),maxPerDay:Number(b.maxPerDay),allowInstant:b.allowInstant===true,allowRequests:b.allowRequests===true}
- res.json(await Availability.findOneAndUpdate({expert:req.user.id},{$set:value},{upsert:true,new:true,runValidators:true}))
+ res.json(await Availability.findOneAndUpdate({expert:req.user.id},{$set:value},{upsert:true,returnDocument: 'after',runValidators:true}))
 })
 router.get('/expert/clients',...expertRead,async(req,res)=>{
  const ids=await Booking.find({expert:req.user.id,status:{$in:['confirmed','in_progress','completed']}}).distinct('mother');res.json({items:await User.find({_id:{$in:ids}}).select(isReadOnlyExpert(req.user)?'name':'name email')})
@@ -279,7 +289,7 @@ router.post('/me/journal',...mother,async(req,res)=>{
  const m=await motherFor(req.user),red=symptoms.filter(x=>redFlags.includes(x)).sort(),redFlag=red.length>0,date=istDate()
  const previous=await Journal.findOne({mother:req.user.id,date}).select('symptoms followedUpBy followedUpAt')
  const added=red.some(x=>!previous?.symptoms.includes(x)),reopen=redFlag&&(added||previous?.followedUpBy?.length>0)
- const entry=await Journal.findOneAndUpdate({mother:req.user.id,date},{$set:{mood:req.body.mood,symptoms,noteCipher:encrypt(clean(req.body.note).slice(0,5000)),shared:req.body.shared===undefined?m.consents.shareMedical:req.body.shared===true,redFlag},...(reopen?{$unset:{followedUpBy:1,...(added?{acknowledgedAt:1}:{})}}:{})},{upsert:true,new:true,runValidators:true})
+ const entry=await Journal.findOneAndUpdate({mother:req.user.id,date},{$set:{mood:req.body.mood,symptoms,noteCipher:encrypt(clean(req.body.note).slice(0,5000)),shared:req.body.shared===undefined?m.consents.shareMedical:req.body.shared===true,redFlag},...(reopen?{$unset:{followedUpBy:1,...(added?{acknowledgedAt:1}:{})}}:{})},{upsert:true,returnDocument: 'after',runValidators:true})
  if(redFlag){
   // A new symptom, or a check-in after someone already followed up, alerts again; saving the same entry twice does not.
   const key=`redflag:${entry.id}:${red.join('|')}:${+(previous?.followedUpAt||0)}`,info={motherId:req.user.id,private:true}
@@ -292,7 +302,7 @@ router.post('/me/journal/:id/acknowledge',...mother,async(req,res)=>{await Journ
 router.get('/threads',...auth,async(req,res)=>{assert(isMother(req.user)||req.user.role==='expert','Chat is private.',403);res.json({items:await Thread.find(isMother(req.user)?{mother:req.user.id}:{expert:req.user.id}).populate('mother expert','name')})})
 async function ownThread(req){const t=await Thread.findById(id(req.params.id));assert(t&&(String(t.mother)===req.user.id||String(t.expert)===req.user.id),'Thread not found.',404);return t}
 router.get('/threads/:id/messages',...auth,async(req,res)=>{const t=await ownThread(req),p=page(req),messages=await Message.find({thread:t.id}).select('+bodyCipher').sort({createdAt:-1}).skip((p.page-1)*p.limit).limit(p.limit);if(!isReadOnlyExpert(req.user))await Message.updateMany({thread:t.id,sender:{$ne:req.user.id},readAt:null},{$set:{readAt:new Date()}});res.json({items:messages.reverse().map(m=>({...m.toObject(),body:decrypt(m.bodyCipher,''),bodyCipher:undefined})),...p,total:await Message.countDocuments({thread:t.id}),readOnly:isReadOnlyExpert(req.user)||+t.closesAt<Date.now()})})
-router.post('/threads/:id/messages',...auth,requireWritableWorkspace,async(req,res)=>{
+router.post('/threads/:id/messages',...auth,requireWritableWorkspace,accountLimit('message'),async(req,res)=>{
  const t=await ownThread(req);assert(+t.closesAt>=Date.now(),'This thread is read-only 30 days after your last session.',403)
  const text=clean(req.body.body);assert(text.length>0&&text.length<=5000,'Message must be 1–5,000 characters.')
  const attachments=(req.body.attachments||[]).slice(0,5);for(const a of attachments)assert(await Document.exists({_id:id(a.documentId),owner:req.user.id}),'Attachment ownership mismatch.')
@@ -310,13 +320,13 @@ router.post('/threads/:id/messages',...auth,requireWritableWorkspace,async(req,r
  }
  res.status(201).json({id:msg.id,...(crisis?{safetyNotice:'If you are in danger or thinking of harming yourself, please call your local emergency number or Tele-MANAS at 14416 (India, free, 24x7) right now. Your care team has been alerted.'}:{})})
 })
-router.post('/messages/:id/report',...auth,requireWritableWorkspace,async(req,res)=>{const msg=await Message.findById(id(req.params.id));assert(msg,'Message not found.',404);const t=await Thread.findById(msg.thread);assert(t&&[String(t.mother),String(t.expert)].includes(req.user.id),'Access denied.',403);msg.reported=true;await msg.save();res.json({ok:true})})
+router.post('/messages/:id/report',...auth,requireWritableWorkspace,accountLimit('report'),accountLimit('report-hour'),async(req,res)=>{const msg=await Message.findById(id(req.params.id));assert(msg,'Message not found.',404);const t=await Thread.findById(msg.thread);assert(t&&[String(t.mother),String(t.expert)].includes(req.user.id),'Access denied.',403);msg.reported=true;await msg.save();res.json({ok:true})})
 router.get('/me/membership',...mother,async(req,res)=>res.json({profile:await motherFor(req.user),plans,subscription:await Subscription.findOne({mother:req.user.id}).sort({createdAt:-1})}))
 router.post('/subscriptions',...mother,async(req,res)=>{await motherFor(req.user);res.json(await createSubscription(req.user,req.body.plan))})
 router.post('/subscriptions/change',...mother,async(req,res)=>{
  const next=req.body.plan;assert(Object.hasOwn(plans,next),'Unknown plan.');const sub=await Subscription.findOne({mother:req.user.id,status:'active'});assert(sub,'No active subscription.',404);assert(next!==sub.plan,'This is already your plan.')
  const upgrade=plans[next].price>plans[sub.plan].price
- if(sub.providerId.startsWith('mock_')){
+ if(paymentMock()&&sub.providerId.startsWith('mock_')){
    if(upgrade){await Mother.updateOne({user:req.user.id},{$set:{plan:next},$inc:{credits:Math.max(0,plans[next].credits-plans[sub.plan].credits)}});sub.plan=next}else sub.pendingPlan=next
  }else if(next==='sanctuary'){await razor(`/subscriptions/${sub.providerId}/cancel`,{cancel_at_cycle_end:1});sub.pendingPlan=next}
  else{const planId=process.env[next==='village'?'RAZORPAY_VILLAGE_PLAN_ID':'RAZORPAY_PREMIUM_PLAN_ID'];assert(planId,'Configure subscription plan IDs.',503);await razor(`/subscriptions/${sub.providerId}`,{plan_id:planId,schedule_change_at:upgrade?'now':'cycle_end',customer_notify:1},'PATCH');sub.pendingPlan=next}
@@ -325,19 +335,19 @@ router.post('/subscriptions/change',...mother,async(req,res)=>{
 router.get('/expert/earnings',...expertRead,async(req,res)=>{
  const e=await Expert.findOne({user:req.user.id}),bookings=await Booking.find({expert:req.user.id,status:'completed'}).sort({endAt:-1}),items=bookings.map(b=>({booking:b.id,date:b.endAt,...payoutFor(b,e.commissionPct),payableAfter:new Date(+b.endAt+48*HOUR),paid:!!b.payoutId}));const hosted=await Group.find({host:req.user.id,startAt:{$lt:new Date()}});for(const g of hosted){const end=new Date(+g.startAt+g.durationMin*MIN);if(+end>Date.now())continue;for(const reg of await GroupRegistration.find({group:g.id,status:'confirmed',amount:{$gt:0}})){const fee=Math.round(reg.amount*30)/100;items.push({booking:reg.id,date:end,gross:reg.amount,fee,net:Math.round((reg.amount-fee)*100)/100,payableAfter:new Date(+end+48*HOUR),paid:!!reg.payoutId,group:g.title})}}res.json({items,gross:items.reduce((s,x)=>s+x.gross,0),fee:items.reduce((s,x)=>s+x.fee,0),net:items.reduce((s,x)=>s+x.net,0),payouts:await Payout.find({expert:req.user.id}).sort({createdAt:-1})})
 })
-router.post('/bookings/:id/review',...mother,async(req,res)=>{
+router.post('/bookings/:id/review',...mother,accountLimit('review'),async(req,res)=>{
  const b=await ownBooking(req);assert(b.status==='completed'&&Date.now()-+b.endAt<=14*DAY,'Reviews are available for 14 days after a completed session.');assert(Number.isInteger(req.body.stars)&&req.body.stars>=1&&req.body.stars<=5,'Choose 1–5 stars.');await Review.create({booking:b.id,mother:req.user.id,expert:b.expert,stars:req.body.stars,text:clean(req.body.text).slice(0,2000)});await recalculateRating(b.expert);res.json({ok:true})
 })
 router.get('/expert/reviews',...expertRead,async(req,res)=>list(res,Review,{expert:req.user.id},req,{path:'mother',select:'name'},isReadOnlyExpert(req.user)?'stars text mother reply':undefined))
-router.post('/reviews/:id/reply',...expert,async(req,res)=>{assert(clean(req.body.text),'Enter a reply.');const r=await Review.findOneAndUpdate({_id:id(req.params.id),expert:req.user.id,reply:{$in:[null,'']}},{$set:{reply:clean(req.body.text).slice(0,2000)}},{new:true});assert(r,'Review already replied to or not found.',409);res.json({review:r})})
-router.post('/reviews/:id/report',...auth,requireWritableWorkspace,async(req,res)=>{assert(clean(req.body.reason),'Give a report reason.');await Review.updateOne({_id:id(req.params.id)},{$set:{reportReason:clean(req.body.reason).slice(0,500)}});res.json({ok:true})})
+router.post('/reviews/:id/reply',...expert,async(req,res)=>{assert(clean(req.body.text),'Enter a reply.');const r=await Review.findOneAndUpdate({_id:id(req.params.id),expert:req.user.id,reply:{$in:[null,'']}},{$set:{reply:clean(req.body.text).slice(0,2000)}},{returnDocument: 'after'});assert(r,'Review already replied to or not found.',409);res.json({review:r})})
+router.post('/reviews/:id/report',...auth,requireWritableWorkspace,accountLimit('report'),accountLimit('report-hour'),async(req,res)=>{assert(clean(req.body.reason),'Give a report reason.');const r=await Review.updateOne({_id:id(req.params.id),$or:[{expert:req.user.id},{mother:req.user.id}]},{$set:{reportReason:clean(req.body.reason).slice(0,500)}});assert(r.matchedCount,'Review not found.',404);res.json({ok:true})})
 router.get('/groups',async(req,res)=>res.json({items:await Group.find({status:'live',startAt:{$gt:new Date()},host:{$in:await activeExpertIds()}}).select('-registrations').populate('host','name')}))
 router.get('/expert/groups',...expertRead,async(req,res)=>{
  if(!isReadOnlyExpert(req.user))return list(res,Group,{host:req.user.id},req)
  return list(res,Group,{host:req.user.id},req,null,'title startAt status capacity registrations',
    group=>({_id:group.id,title:group.title,startAt:group.startAt,status:group.status,capacity:group.capacity,registeredCount:group.registrations?.length||0}))
 })
-router.post('/expert/groups',...expert,async(req,res)=>{assert(clean(req.body.title)&&+new Date(req.body.startAt)>Date.now()&&Number.isInteger(req.body.capacity)&&req.body.capacity>=1&&req.body.capacity<=500&&req.body.durationMin>=15&&req.body.durationMin<=180&&Number(req.body.priceInr)>=0,'Enter valid group session details.');const g=await Group.create({host:req.user.id,title:clean(req.body.title),startAt:req.body.startAt,durationMin:req.body.durationMin,capacity:req.body.capacity,priceInr:req.body.priceInr,audience:clean(req.body.audience)});res.status(201).json({group:g})})
+router.post('/expert/groups',...expert,async(req,res)=>{assert(clean(req.body.title)&&+new Date(req.body.startAt)>Date.now()&&Number.isInteger(req.body.capacity)&&req.body.capacity>=1&&req.body.capacity<=500&&Number.isInteger(req.body.durationMin)&&req.body.durationMin>=15&&req.body.durationMin<=180&&Number.isInteger(req.body.priceInr)&&req.body.priceInr>=0&&req.body.priceInr<=100000,'Enter valid group session details: whole numbers, price ₹0–₹1,00,000.');const g=await Group.create({host:req.user.id,title:clean(req.body.title),startAt:req.body.startAt,durationMin:req.body.durationMin,capacity:req.body.capacity,priceInr:req.body.priceInr,audience:clean(req.body.audience)});res.status(201).json({group:g})})
 router.get('/me/library',...mother,async(req,res)=>{const m=await motherFor(req.user);res.json({bookmarks:m.bookmarks,groups:m.groups,sessions:await Group.find({'registrations.mother':req.user.id}).select('-registrations').populate('host','name')})})
 router.put('/me/library',...mother,async(req,res)=>{const m=await motherFor(req.user);if(Array.isArray(req.body.bookmarks))m.bookmarks=req.body.bookmarks.slice(0,100).map(x=>clean(x).slice(0,500));if(Array.isArray(req.body.groups))m.groups=req.body.groups.slice(0,30).map(x=>clean(x).slice(0,80));await m.save();res.json({profile:m})})
 router.get('/care/templates',...expert,async(req,res)=>res.json({items:await CareTemplate.find()}))
@@ -415,7 +425,7 @@ router.get('/admin/care/bookings',...admin,async(req,res)=>{
  const active=await activeExpertIds(),activeSet=new Set(active.map(String)),live=[...OPEN,...ASKING]
  const unavailable={status:{$in:live},expert:{$exists:true,$nin:active},$or:[{endAt:{$gt:new Date()}},{endAt:null}]}
  const show=req.query.show==='unavailable'?{filter:unavailable,sort:{startAt:1}}:req.query.show==='unfinished'?bookingView('unfinished'):{filter:{},sort:{createdAt:-1}}
- const p=page(req),filter={...(req.query.status?{status:req.query.status}:{}),$and:[show.filter]},items=await Booking.find(filter).populate([{path:'mother',select:'name email'},{path:'expert',select:'name'},{path:'service',select:'title'}]).select('-request.noteCipher -notes +intakeCipher').sort(show.sort).skip((p.page-1)*p.limit).limit(p.limit)
+ const p=page(req),filter={...(req.query.status?{status:String(req.query.status)}:{}),$and:[show.filter]},items=await Booking.find(filter).populate([{path:'mother',select:'name email'},{path:'expert',select:'name'},{path:'service',select:'title'}]).select('-request.noteCipher -notes +intakeCipher').sort(show.sort).skip((p.page-1)*p.limit).limit(p.limit)
  res.json({items:items.map(b=>{const value=b.toObject();delete value.intakeCipher;if(value.meeting)delete value.meeting.url;value.expertUnavailable=Boolean(b.expert)&&live.includes(b.status)&&(!b.endAt||+b.endAt>Date.now())&&!activeSet.has(String(b.expert._id||b.expert));return value}),...p,total:await Booking.countDocuments(filter)})
 })
 router.post('/admin/bookings',...admin,async(req,res)=>{
@@ -431,11 +441,18 @@ router.post('/admin/bookings/:id/cancel',...admin,async(req,res)=>{
  const booking=await Booking.findById(id(req.params.id));assert(booking,'Booking not found.',404)
  assert(booking.mother,'Only individual customer appointments can be cancelled here.',400)
  const before={status:booking.status,payment:booking.payment?.status}
- const updated=await cancelBooking(booking,'admin',req.body.reason)
- await audit(req,'booking.cancelled_by_admin',booking.id,before,{status:updated.status,refundFraction:updated.payment?.refundFraction},req.body.reason)
+ // Cancelling refunds the whole payment, so it follows the same approval rules as the refund action.
+ const refund=booking.payment?.captured&&booking.payment.kind!=='credit'&&!booking.payment.refunded?Number(booking.payment.amount)||0:0
+ if(refund>0){
+  assert(req.user.role==='superadmin'||refund<=5000,'Cancelling this session would refund more than ₹5,000, which requires a superadmin.',403)
+  assertRecentAuth(req)
+ }
+ const reason=clean(req.body.reason).slice(0,1000)
+ const updated=await cancelBooking(booking,'admin',reason)
+ await audit(req,'booking.cancelled_by_admin',booking.id,before,{status:updated.status,refundFraction:updated.payment?.refundFraction},reason)
  res.json({booking:updated})
 })
-router.post('/admin/bookings/:id/refund',...admin,async(req,res)=>{const b=await Booking.findById(id(req.params.id));assert(b,'Booking not found.',404);assert([0.5,1].includes(Number(req.body.fraction))&&clean(req.body.reason).length>=3,'Choose full/50% refund and provide a reason.');const amount=b.payment.amount*Number(req.body.fraction);assert(req.user.role==='superadmin'||amount<=5000,'Refunds above ₹5,000 require superadmin.',403);assert(!b.payment.refunded,'Refund already processed.',409);b.payment.refundFraction=Number(req.body.fraction);b.payment.refundReason=clean(req.body.reason);b.payment.refundState='pending';await b.save();await refundBooking(b,Number(req.body.fraction));await audit(req,'booking.refund',b.id,{captured:b.payment.captured},{fraction:req.body.fraction},req.body.reason);res.json({ok:true})})
+router.post('/admin/bookings/:id/refund',...admin,requireRecentAuth,async(req,res)=>{const b=await Booking.findById(id(req.params.id));assert(b,'Booking not found.',404);assert([0.5,1].includes(Number(req.body.fraction))&&clean(req.body.reason).length>=3,'Choose full/50% refund and provide a reason.');const amount=b.payment.amount*Number(req.body.fraction);assert(req.user.role==='superadmin'||amount<=5000,'Refunds above ₹5,000 require superadmin.',403);assert(!b.payment.refunded,'Refund already processed.',409);b.payment.refundFraction=Number(req.body.fraction);b.payment.refundReason=clean(req.body.reason);b.payment.refundState='pending';await b.save();await refundBooking(b,Number(req.body.fraction));await audit(req,'booking.refund',b.id,{captured:b.payment.captured},{fraction:req.body.fraction},req.body.reason);res.json({ok:true})})
 router.post('/admin/bookings/:id/reassign',...admin,async(req,res)=>{
  const b=await Booking.findById(id(req.params.id));assert(b&&b.status==='confirmed','Only confirmed bookings can be reassigned.');assert(clean(req.body.reason).length>=3,'Provide a reassignment reason.');const old=await Service.findById(b.service),s=await Service.findOne({_id:id(req.body.serviceId),active:true,type:old.type,durationMin:b.durationMin});assert(s,'Choose a replacement with the same service and duration.')
  assert(String(s.expert) !== String(b.expert), 'Choose a different expert.')
@@ -449,7 +466,7 @@ router.post('/admin/bookings/:id/reassign',...admin,async(req,res)=>{
    }, { ...retireMeeting(b), $set: {
      expert: s.expert, expertKey: String(s.expert), expertId: String(s.expert), expertName,
      service: s.id, reservedMinutes: slot.reservedMinutes, meeting: newMeeting('reassigned'),
-   } }, { new: true,session })
+   } }, { returnDocument: 'after',session })
    } catch (error) { slotWriteError(error) }
  })
  assert(updated, 'Booking changed.', 409)
@@ -476,7 +493,7 @@ router.get('/admin/care/users/:id',...admin,async(req,res)=>{
  // Delegated staff see only the parts their other permissions already allow.
  const may=permission=>req.user.role!=='staff'||hasAdminPermission(req.user.adminPermissions,permission)
  const isExpert=u.role==='expert',day=value=>value?new Date(value).toISOString().slice(0,10):''
- const account={_id:u.id,name:u.name,email:u.email,role:u.role,status:u.status||'active',emailVerified:u.emailVerified===true,phone:u.notificationPhone||'',createdAt:u.createdAt,lastLoginAt:u.lastLoginAt||null,termsAcceptedAt:u.termsAcceptedAt||null,marketingOptIn:u.marketingOptIn===true}
+ const account={_id:u.id,name:u.name,email:u.email,role:u.role,status:u.status||'active',emailVerified:u.emailVerified===true,twoStep:u.mfaEnabled===true,phone:u.notificationPhone||'',createdAt:u.createdAt,lastLoginAt:u.lastLoginAt||null,termsAcceptedAt:u.termsAcceptedAt||null,marketingOptIn:u.marketingOptIn===true}
  let mother=null,expert=null,sessions=null
  if(!isExpert){
   const m=await Mother.findOne({user:u.id}).populate('coach','name email'),signup=u.profile||{}
@@ -510,7 +527,7 @@ router.get('/admin/care/users/:id',...admin,async(req,res)=>{
  }
  res.set('Cache-Control','no-store').json({account,mother,expert,sessions})
 })
-router.patch('/admin/users/:id/status',...admin,async(req,res)=>{const u=await User.findById(id(req.params.id));assert(u&&u.id!==req.user.id,'Cannot change your own status.');assert(!['admin','superadmin','staff'].includes(u.role)||req.user.role==='superadmin','Only superadmin can manage administrative accounts.',403);assert(['active','suspended'].includes(req.body.status)&&clean(req.body.reason).length>=3,'A status and reason are required.');const before=u.status
+router.patch('/admin/users/:id/status',...admin,requireRecentAuth,async(req,res)=>{const u=await User.findById(id(req.params.id));assert(u&&u.id!==req.user.id,'Cannot change your own status.');assert(!['admin','superadmin','staff'].includes(u.role)||req.user.role==='superadmin','Only superadmin can manage administrative accounts.',403);assert(['active','suspended'].includes(req.body.status)&&clean(req.body.reason).length>=3,'A status and reason are required.');const before=u.status
  if(req.body.status==='suspended'){if(before!=='suspended')u.statusBeforeSuspension=before;u.status='suspended'}
  else{
   // Reactivating never approves anyone: an expert returns to the state their review allows.
@@ -519,6 +536,8 @@ router.patch('/admin/users/:id/status',...admin,async(req,res)=>{const u=await U
   u.statusBeforeSuspension=undefined
  }
  u.tokenVersion++;await u.save();await audit(req,'user.status',u.id,before,u.status,req.body.reason)
+ await Refresh.deleteMany({user:u.id});disconnectUser(u.id)
+ securityEvent(req,'admin.account_status',{actor:req.user,target:u.id,details:{before,after:u.status}})
  let affected=[]
  if(u.role==='expert'){
   affected=await upcomingFor(u.id)
@@ -543,15 +562,15 @@ router.get('/admin/reported-messages/:id',...admin,async(req,res)=>{const msg=aw
 })
 router.patch('/admin/reported-messages/:id',...admin,async(req,res)=>{
  assert(clean(req.body.reason).length>=3,'Add a short note about what was done.')
- const msg=await Message.findOneAndUpdate({_id:id(req.params.id),reported:true},{$set:{reported:false,reportResolvedAt:new Date(),reportResolvedBy:req.user.id}},{new:true})
+ const msg=await Message.findOneAndUpdate({_id:id(req.params.id),reported:true},{$set:{reported:false,reportResolvedAt:new Date(),reportResolvedBy:req.user.id}},{returnDocument: 'after'})
  assert(msg,'Reported message not found.',404);await audit(req,'reported_message.resolved',msg.id,null,'resolved',req.body.reason);res.json({ok:true})
 })
-router.patch('/admin/reviews/:id',...admin,async(req,res)=>{assert(['visible','removed'].includes(req.body.status)&&clean(req.body.reason),'Choose a moderation decision and reason.');const review=await Review.findByIdAndUpdate(id(req.params.id),{$set:{status:req.body.status},$unset:{reportReason:1}},{new:true});assert(review,'Review not found.',404);await recalculateRating(review.expert);await audit(req,'review.moderate',review.id,null,req.body.status,req.body.reason);await alert(review.mother,'review.moderated','Review moderation update',clean(req.body.reason));res.json({ok:true})})
+router.patch('/admin/reviews/:id',...admin,async(req,res)=>{assert(['visible','removed'].includes(req.body.status)&&clean(req.body.reason),'Choose a moderation decision and reason.');const review=await Review.findByIdAndUpdate(id(req.params.id),{$set:{status:req.body.status},$unset:{reportReason:1}},{returnDocument: 'after'});assert(review,'Review not found.',404);await recalculateRating(review.expert);await audit(req,'review.moderate',review.id,null,req.body.status,req.body.reason);await alert(review.mother,'review.moderated','Review moderation update',clean(req.body.reason));res.json({ok:true})})
 router.get('/admin/care/settings',...admin,async(req,res)=>res.json({items:await Settings.find(),templates:await CareTemplate.find(),plans,redFlags}))
 router.get('/admin/care/groups',...admin,async(req,res)=>list(res,Group,{},req,{path:'host',select:'name'}))
 router.patch('/admin/care/groups/:id',...admin,async(req,res)=>{assert(['live','rejected'].includes(req.body.status),'Choose live or rejected.');await transaction(async session=>{const g=await Group.findById(id(req.params.id)).session(session);assert(g,'Group not found.',404);await Expert.updateOne({user:g.host},{$inc:{lockVersion:1}},{session});if(req.body.status==='live'){const end=new Date(+g.startAt+g.durationMin*MIN);assert(!await Booking.exists({expert:g.host,status:{$in:['confirmed','in_progress','held']},startAt:{$lt:end},endAt:{$gt:g.startAt}}).session(session),'Group overlaps an individual booking.',409);assert(!await Group.exists({_id:{$ne:g._id},host:g.host,status:'live',startAt:{$lt:end},$expr:{$gt:[{$add:['$startAt',{$multiply:['$durationMin',MIN]}]},g.startAt]}}).session(session),'Group overlaps another group.',409)}g.status=req.body.status;await g.save({session})});await audit(req,'group.review',req.params.id,null,req.body.status,req.body.reason||'Group review');res.json({ok:true})})
 router.get('/admin/care/payouts',...admin,async(req,res)=>list(res,Payout,{},req,{path:'expert',select:'name email'}))
-router.post('/admin/payouts/:id/mark-paid',...admin,requireRole('superadmin'),async(req,res)=>{assert(clean(req.body.utr).length>=5,'Enter the bank transfer UTR.');const p=await Payout.findOneAndUpdate({_id:id(req.params.id),status:'pending'},{$set:{status:'paid',utr:clean(req.body.utr)}},{new:true});assert(p,'Pending payout not found.',404);await audit(req,'payout.paid',p.id,null,{utr:p.utr},'Bank transfer recorded');await alert(p.expert,'payout.paid','Payout sent','Your earnings statement has been updated.');res.json({payout:p})})
+router.post('/admin/payouts/:id/mark-paid',...admin,requireRole('superadmin'),requireRecentAuth,async(req,res)=>{assert(clean(req.body.utr).length>=5&&clean(req.body.utr).length<=60,'Enter the bank transfer UTR (5 to 60 characters).');const p=await Payout.findOneAndUpdate({_id:id(req.params.id),status:'pending'},{$set:{status:'paid',utr:clean(req.body.utr)}},{returnDocument: 'after'});assert(p,'Pending payout not found.',404);await audit(req,'payout.paid',p.id,null,{utr:p.utr},'Bank transfer recorded');await alert(p.expert,'payout.paid','Payout sent','Your earnings statement has been updated.');res.json({payout:p})})
 async function auditTargets(rows){
  const ids=[...new Set(rows.map(r=>String(r.resourceId)).filter(x=>/^[a-f0-9]{24}$/i.test(x)))],within={_id:{$in:ids}}
  const [users,experts,bookings,groups,reviews,inquiries]=await Promise.all([

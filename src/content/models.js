@@ -27,6 +27,9 @@ const contentSchema = new Schema({
 }, { timestamps: true })
 contentSchema.index({ type: 1, slug: 1 }, { unique: true })
 contentSchema.index({ type: 1, status: 1, publishedAt: -1 })
+// The public and admin lists sort with English collation; an index is only used when it has the same one.
+contentSchema.index({ type: 1, status: 1, publishedAt: -1, _id: -1 }, { name: 'type_status_en', collation: { locale: 'en' } })
+contentSchema.index({ type: 1, updatedAt: -1 }, { name: 'type_updated_en', collation: { locale: 'en' } })
 
 // Cover images uploaded for content. They are public by design, unlike every other upload.
 const imageSchema = new Schema({

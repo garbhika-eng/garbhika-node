@@ -1,0 +1,12 @@
+# TEMPLATE: /etc/systemd/system/garbhika-backup.timer
+#   sudo systemctl enable --now garbhika-backup.timer
+[Unit]
+Description=Nightly Garbhika backup
+
+[Timer]
+OnCalendar=*-*-* 02:17:00
+RandomizedDelaySec=600
+Persistent=true
+
+[Install]
+WantedBy=timers.target

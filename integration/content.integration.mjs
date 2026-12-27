@@ -11,9 +11,10 @@ import User from '../src/models/User.js'
 import AuditLog from '../src/models/AuditLog.js'
 import { ContentItem } from '../src/content/models.js'
 import { STARTER_CONTENT } from '../src/content/starter.js'
+import { ACCESS_CLAIMS } from '../src/services/tokens.js'
 
 let db, app, admin, mother, reader, writer, ip = 0
-const token = u => jwt.sign({ sub: u.id, purpose: 'access', version: u.tokenVersion || 0 }, process.env.JWT_SECRET, { expiresIn: '15m' })
+const token = u => jwt.sign({ sub: u.id, purpose: 'access', version: u.tokenVersion || 0 }, process.env.JWT_SECRET, { expiresIn: '15m', ...ACCESS_CLAIMS })
 const nextIp = () => `10.1.0.${(ip++ % 250) + 1}`
 const as = (u, method, path) => request(app)[method]('/api' + path).set('Authorization', 'Bearer ' + token(u)).set('X-Forwarded-For', nextIp())
 const open = path => request(app).get('/api' + path).set('X-Forwarded-For', nextIp())

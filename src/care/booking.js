@@ -12,9 +12,9 @@ import Booking from '../models/Booking.js'
 import User from '../models/User.js'
 import { Availability, Expert, Mother, Service, Thread, Notification, Job, Group, Settings, Review } from './models.js'
 import { assert } from '../utils/validation.js'
-import { DAY,HOUR,MIN,istDate,activeStates,validDate,cancellationPolicy } from './policy.js'
+import { DAY,HOUR,MIN,istDate,validDate,cancellationPolicy } from './policy.js'
 import { encrypt } from './security.js'
-import { razor,paymentMock } from './integrations.js'
+import { razor,paymentMock,paymentsConfigured,unpaidBlocked } from './integrations.js'
 // Serialize appointment changes for both participants within the transaction.
 export async function lockParticipants(expertId, motherId, session) {
   assert((await Expert.updateOne({user:expertId},{$inc:{lockVersion:1}},{session})).matchedCount,'Expert is unavailable.',409)
@@ -50,7 +50,7 @@ export async function both(booking,type,title) {
 }
 const minutes=s=>Number(s.slice(0,2))*60+Number(s.slice(3))
 export async function peekAvailability(id) {const existing=await Availability.findOne({expert:id});if(existing)return existing;const defaults=(await Settings.findOne({key:'bookingDefaults'}))?.value||{};return new Availability({expert:id,...defaults})}
-export async function availabilityFor(id) {const defaults=(await Settings.findOne({key:'bookingDefaults'}))?.value||{};return await Availability.findOneAndUpdate({expert:id},{$setOnInsert:{expert:id,...defaults}},{new:true,upsert:true,setDefaultsOnInsert:true})}
+export async function availabilityFor(id) {const defaults=(await Settings.findOne({key:'bookingDefaults'}))?.value||{};return await Availability.findOneAndUpdate({expert:id},{$setOnInsert:{expert:id,...defaults}},{returnDocument: 'after',upsert:true,setDefaultsOnInsert:true})}
 async function availableExpert(expertId, now, session, reschedule = false) {
   const expert = await Expert.findOne({ user: expertId, ...(!reschedule ? { accepting: true } : {}),
     'verification.status': 'approved' }, null, session ? { session } : {}).select('+googleCipher')
@@ -172,7 +172,9 @@ export async function createBooking(user,input,{welcome=false,createdBy=null}={}
   const service=await Service.findOne({_id:input.serviceId,active:true});assert(service,'Service not found.',404)
   assert(['instant','request'].includes(input.mode),'Choose instant or request booking.')
   assert(['credit','paid'].includes(input.paymentKind)||welcome&&input.paymentKind==='welcome','Choose credit or paid booking.')
-  const paymentBypassed=input.paymentKind==='paid'&&!(process.env.RAZORPAY_KEY_ID&&process.env.RAZORPAY_KEY_SECRET)
+  const paymentBypassed=input.paymentKind==='paid'&&!paymentsConfigured()
+  // An administrator booking for a customer (createdBy) is a deliberate act and stays possible.
+  assert(!(paymentBypassed&&service.priceInr>0&&!createdBy&&unpaidBlocked()),'Online payment is not available yet, so this session cannot be booked online. Please contact Garbhika.',409)
   if(welcome)assert(input.mode==='instant'&&service.type==='guidance'&&String(service.expert)===String(m.coach),'The free welcome call must be with your assigned coach.')
   const expert=await Expert.findOne({user:service.expert,accepting:true,'verification.status':'approved'});assert(expert&&!credentialBlock(expert)&&profileCompletion(expert).complete,'Expert is not bookable.',409)
   const a=await availabilityFor(service.expert);assert(input.mode==='instant'?a.allowInstant:a.allowRequests,'This booking mode is disabled.')
@@ -247,7 +249,7 @@ export async function onConfirmed(b, { repeat = false } = {}) {
     if (b.meeting?.noticePending) await queueMeeting(b)
     return
   }
-  if(!b.meeting?.revision && process.env.DAILY_API_KEY)try{await (await import('./integrations.js')).roomFor(b)}catch(e){await Job.updateOne({key:'room:'+b.id},{$setOnInsert:{type:'room',payload:{bookingId:b.id},dueAt:new Date()}},{upsert:true})}
+  if(!b.meeting?.revision && process.env.DAILY_API_KEY)try{await (await import('./integrations.js')).roomFor(b)}catch{await Job.updateOne({key:'room:'+b.id},{$setOnInsert:{type:'room',payload:{bookingId:b.id},dueAt:new Date()}},{upsert:true})}
   await Thread.updateOne({mother:b.mother,expert:b.expert},{$max:{closesAt:new Date(+b.endAt+30*DAY)}},{upsert:true})
   if (b.meeting?.revision) await queueMeeting(b)
   else await both(b,'booking.confirmed','Session confirmed')
@@ -279,7 +281,7 @@ export async function confirmRequest(b,startAt,{chosenByMother=false}={}) {
         status: confirmed ? 'confirmed' : 'held',
         ...(confirmed ? {} : { holdUntil: new Date(Date.now() + 10 * MIN) }),
         ...(credit ? {'payment.creditUsed': true, 'payment.captured': true, 'payment.status': 'credit_used'} : {}),
-      } }, { new: true, session })
+      } }, { returnDocument: 'after', session })
       assert(claimed, 'Request already resolved. Refresh and retry.', 409)
       return claimed
     } catch (error) {
@@ -306,7 +308,7 @@ export async function cancelBooking(b,by,reason) {
   // After the start time only an administrator can cancel.
   assert(by==='admin'||!['held','confirmed'].includes(b.status)||!b.startAt||+b.startAt>Date.now(),'This session has already started, so it can no longer be cancelled.',409)
   const policy=cancellationPolicy(b,by)
-  const current=await Booking.findOneAndUpdate({_id:b.id,status:b.status,'meeting.revision':b.meeting?.revision||{$exists:false}}, {...retireMeeting(b),$set:{...(b.meeting?.revision?{'meeting.state':'cancelled'}:{}),status:by==='admin'?'cancelled_by_admin':by==='expert'?'cancelled_by_expert':'cancelled_by_mother',cancel:{by,at:new Date(),reason:String(reason).slice(0,500)},'payment.refundFraction':policy.fraction,'payment.refundReason':reason,'payment.refundState':policy.fraction>0?'pending':'not_applicable'},$unset:{'meeting.url':1,'meeting.noticePending':1}},{new:true})
+  const current=await Booking.findOneAndUpdate({_id:b.id,status:b.status,'meeting.revision':b.meeting?.revision||{$exists:false}}, {...retireMeeting(b),$set:{...(b.meeting?.revision?{'meeting.state':'cancelled'}:{}),status:by==='admin'?'cancelled_by_admin':by==='expert'?'cancelled_by_expert':'cancelled_by_mother',cancel:{by,at:new Date(),reason:String(reason).slice(0,500)},'payment.refundFraction':policy.fraction,'payment.refundReason':String(reason).slice(0,500),'payment.refundState':policy.fraction>0?'pending':'not_applicable'},$unset:{'meeting.url':1,'meeting.noticePending':1}},{returnDocument: 'after'})
   assert(current,'Booking changed. Refresh and retry.',409)
   if(policy.goodwill)await Mother.updateOne({user:b.mother},{$inc:{goodwillInr:policy.goodwill}})
   await both(current,'booking.cancelled',by==='admin'?'Appointment cancelled by Garbhika':'Session cancelled')
@@ -327,7 +329,7 @@ export async function refundBooking(b,fraction) {
   return Booking.findById(b.id)
 }
 export async function completeSession(filter) {
-  const booking=await Booking.findOneAndUpdate({...filter,status:{$in:['confirmed','in_progress']},endAt:{$lte:new Date()}},{$set:{status:'completed'}},{new:true})
+  const booking=await Booking.findOneAndUpdate({...filter,status:{$in:['confirmed','in_progress']},endAt:{$lte:new Date()}},{$set:{status:'completed'}},{returnDocument: 'after'})
   if(booking)await both(booking,'session.completed','Session completed')
   return booking
 }

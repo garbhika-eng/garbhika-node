@@ -19,11 +19,12 @@ export function validEmail(value) {
   )
 }
 
-export function assert(condition, message, status = 400) {
+export function assert(condition, message, status = 400, retryAfterSeconds) {
   if (!condition) {
     const error = new Error(message)
     error.status = status
     error.userMessage = message
+    if (retryAfterSeconds) error.retryAfter = Math.ceil(retryAfterSeconds)
     throw error
   }
 }

@@ -1,14 +1,18 @@
 import { Router } from 'express'
+import { guardPassword } from '../services/login-throttle.js'
 import bcrypt from 'bcryptjs'
 import { requireAuth } from '../middleware/auth.js'
 import Booking from '../models/Booking.js'
 import User from '../models/User.js'
 import { Expert, Mother } from '../care/models.js'
-import { assert, clean, passwordOk, safeUser } from '../utils/validation.js'
+import { assert, clean, safeUser } from '../utils/validation.js'
+import { assertNewPassword } from '../services/passwords.js'
+import { isPrivileged } from '../services/mfa-policy.js'
+import { securityEvent } from '../services/security-log.js'
+import { disconnectUser } from '../care/realtime.js'
+import { Refresh } from '../care/models.js'
 import { validateProfile } from '../utils/profile.js'
-import { isValidId } from '../utils/ids.js'
 import { recordAudit } from '../services/audit.js'
-import { sendBookingStatus } from '../services/bookingMail.js'
 import { sendMailSafely, clientUrl } from '../services/email.js'
 
 // Logged-in customer routes. Every query is scoped to req.user, so customers only ever see or change their own data.
@@ -62,10 +66,11 @@ router.post('/password', async (req, res) => {
     typeof current === 'string' && current.length > 0,
     'Enter your current password.',
   )
-  assert(passwordOk(next), 'New password must be 8 to 72 characters.')
+  await assertNewPassword(next, { privileged: isPrivileged(req.user), context: [req.user.email, req.user.name] })
+  assert(next !== current, 'Choose a password you are not using now.')
   const user = await User.findById(req.user.id).select('+passwordHash')
   assert(
-    await bcrypt.compare(current, user.passwordHash),
+    await guardPassword(req, 'change:' + user.id, () => bcrypt.compare(current, user.passwordHash)),
     'Your current password is incorrect.',
     400,
   )
@@ -74,6 +79,9 @@ router.post('/password', async (req, res) => {
   user.resetTokenHash = null
   user.resetTokenExpires = null
   await user.save()
+  await Refresh.deleteMany({ user: user.id })
+  disconnectUser(user.id)
+  securityEvent(req, 'auth.password_changed', { actor: user })
   await recordAudit({
     actor: user,
     action: 'auth.password_change',

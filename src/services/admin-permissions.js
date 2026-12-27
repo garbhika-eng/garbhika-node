@@ -50,7 +50,8 @@ export function hasAdminPermission(grants, permission) {
 // without the /api prefix. Unknown paths intentionally deny delegated staff.
 export function permissionForAdminRequest(method, path) {
   const verb = String(method || '').toUpperCase()
-  const route = String(path || '').split('?')[0]
+  // Express matches routes ignoring letter case and a trailing slash, so permissions must do the same.
+  const route = String(path || '').split('?')[0].toLowerCase().replace(/\/+$/, '') || '/'
   // Care APIs are mounted at /api and keep their /admin/care prefix in req.path.
   const careRoute = route.startsWith('/admin/care/') ? route.slice('/admin'.length) : route
 

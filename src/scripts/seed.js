@@ -25,7 +25,7 @@ const customer = await User.findOneAndUpdate(
     tokenVersion: 0,
     passwordHash: await User.hashPassword(password),
   },
-  { upsert: true, new: true },
+  { upsert: true, returnDocument: 'after' },
 )
 
 const day = (offset) =>

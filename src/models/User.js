@@ -33,6 +33,13 @@ const userSchema = new mongoose.Schema(
       default: null,
     },
     googleSubject: { type: String, select: false },
+    // Second sign-in step (authenticator app). The secret is encrypted; recovery codes are stored as hashes.
+    mfaEnabled: { type: Boolean, default: false },
+    mfaEnabledAt: Date,
+    mfaSecret: { type: String, select: false },
+    mfaPending: { type: String, select: false },
+    mfaRecovery: { type: [String], select: false, default: undefined },
+    mfaLastStep: { type: Number, select: false },
     documentLockVersion: { type: Number, default: 0 },
     tokenVersion: { type: Number, default: 0 },
     termsAcceptedAt: Date,
@@ -57,6 +64,8 @@ const userSchema = new mongoose.Schema(
   },
   { timestamps: true },
 )
+userSchema.index({ role: 1, status: 1, name: 1 })
+userSchema.index({ role: 1, createdAt: -1 })
 userSchema.index({ adminUsername: 1 }, { unique: true, partialFilterExpression: { adminUsername: { $type: 'string' } } })
 userSchema.index({ googleSubject: 1 }, { unique: true, partialFilterExpression: { googleSubject: { $type: 'string' } } })
 userSchema.methods.verifyPassword = function (password) {

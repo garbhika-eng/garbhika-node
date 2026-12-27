@@ -20,5 +20,7 @@ const inquirySchema = new mongoose.Schema(
   { timestamps: true }
 )
 
+inquirySchema.index({ createdAt: -1 })
+
 export { subjects }
 export default mongoose.model('Inquiry', inquirySchema)

@@ -2,6 +2,7 @@
 // Run from the backend folder: node src/scripts/seed-garbhika-demo.js
 // This script refuses production and refuses to overwrite any existing account.
 import 'dotenv/config'
+import { randomBytes } from 'node:crypto'
 import mongoose from 'mongoose'
 import User from '../models/User.js'
 import { Mother, Expert, Service, Availability } from '../care/models.js'
@@ -14,7 +15,8 @@ if (process.env.NODE_ENV === 'production') {
 
 const uri = process.env.MONGODB_URI
 if (!uri) throw new Error('MONGODB_URI is required. Set it in the backend .env file.')
-const password = 'Garbhika.123'
+// No password is written in the code: set SEED_PASSWORD, or a random one is created and printed once.
+const password = process.env.SEED_PASSWORD || 'Gb-' + randomBytes(9).toString('base64url')
 const serviceLabels = {
   garbh: 'Garbh Sanskar & Coaching', yoga: 'Pregnancy Yoga', nutrition: 'Pregnancy Nutrition',
   psych: 'Psychological Support', mental: 'Mental Wellness', guidance: 'Pregnancy Guidance', lactation: 'Lactation Support',
@@ -95,7 +97,7 @@ try {
     await Booking.create({mother:customer.user.id,user:customer.user.id,expert:expert.user.id,service:service.id,mode:'request',durationMin:service.durationMin,name:customer.user.name,email:customer.user.email,preferredDate:new Date(`${dateKeyValue}T12:00:00+05:30`),dateKey:dateKeyValue,timeSlot:requestKey,expertKey:String(expert.user.id),expertId:String(expert.user.id),expertName:expert.user.name,notes:'Demo time request for reviewing the booking workflow.',interests:interestLabel[service.type]?[interestLabel[service.type]]:[],status:'requested',termsAcceptedAt:new Date(),cancellationPolicyVersion:'2026-11-28',request:{date:dateKeyValue,window,expiresAt:new Date(Date.now()+2*86400000)},payment:{kind:'paid',amount:service.priceInr,status:'pending',captured:false,creditUsed:false,refunded:false}})
   }
   console.log('Created 7 customers and 11 experts (7 approved/bookable, 4 pending), plus 3 confirmed sessions and 2 time requests.')
-  console.log(`Shared demo password: ${password}`)
+  console.log(`Shared demo password: ${process.env.SEED_PASSWORD ? '(from SEED_PASSWORD)' : password}`)
   console.log('Demo verification documents are placeholders; replace them with real documents before production use.')
 } finally {
   await mongoose.disconnect()

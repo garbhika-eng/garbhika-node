@@ -13,6 +13,7 @@ import { decrypt, encrypt } from '../src/care/security.js'
 import { deliver } from '../src/care/jobs.js'
 import { reconcileMeetingJobs } from '../src/care/booking-meet.js'
 import { reservedMinutes } from '../src/care/booking-slots.js'
+import { ACCESS_CLAIMS } from '../src/services/tokens.js'
 
 test('overlapping transactional bookings, Google Meet retries, Garbhika emails, reschedule and cancellation', { timeout: 90000 }, async t => {
   process.env.JWT_SECRET = 'garbhika-booking-integration-test-secret'
@@ -85,7 +86,7 @@ test('overlapping transactional bookings, Google Meet retries, Garbhika emails, 
 
   const app = createApp()
   const as = (user, method, path) => request(app)[method]('/api' + path).set('Authorization', 'Bearer ' +
-    jwt.sign({ sub: user.id, purpose: 'access', version: 0 }, process.env.JWT_SECRET, { expiresIn: '15m' }))
+    jwt.sign({ sub: user.id, purpose: 'access', version: 0 }, process.env.JWT_SECRET, { expiresIn: '15m', ...ACCESS_CLAIMS }))
   const day = offset => new Date(Date.now() + offset * 86400000).toISOString().slice(0, 10)
   const start = (hour, offset = 3) => day(offset) + 'T' + hour + ':00+05:30'
   const book = (user, hour) => as(user, 'post', '/bookings').send({

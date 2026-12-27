@@ -15,6 +15,7 @@ import { processExpertPhoto, MAX_PHOTO_BYTES } from '../src/care/expert-photo.js
 import { slotsFor } from '../src/care/booking.js'
 import { encrypt } from '../src/care/security.js'
 import { completeFields } from './complete-profile.js'
+import { ACCESS_CLAIMS } from '../src/services/tokens.js'
 
 process.env.JWT_SECRET = 'expert-photo-test-key-at-least-32-characters'
 delete process.env.AWS_S3_BUCKET
@@ -66,7 +67,7 @@ beforeEach(() => {
 })
 
 const app = createApp()
-const bearer = id => 'Bearer ' + jwt.sign({ sub: id, purpose: 'access', version: 0 }, process.env.JWT_SECRET)
+const bearer = id => 'Bearer ' + jwt.sign({ sub: id, purpose: 'access', version: 0 }, process.env.JWT_SECRET, ACCESS_CLAIMS)
 const call = (id, method, path) => { const r = request(app)[method]('/api' + path); return id ? r.set('Authorization', bearer(id)) : r }
 const mine = () => db.profiles.get(ids.profile)
 const image = async (format = 'jpeg', width = 640, height = 640) => sharp({ create: { width, height, channels: 3, background: '#7a3b5d' } })[format]().toBuffer()

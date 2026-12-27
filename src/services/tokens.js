@@ -3,6 +3,21 @@ import jwt from 'jsonwebtoken'
 
 export const sha256 = (value) => createHash('sha256').update(value).digest('hex')
 
+export const ACCESS_CLAIMS = { issuer: 'garbhika-api', audience: 'garbhika-web' }
+
+// Every token this API signs uses HS256. During a secret rotation, tokens signed with
+// JWT_SECRET_PREVIOUS are still accepted until that variable is removed.
+export function verifyToken(token, options = {}) {
+  const settings = { algorithms: ['HS256'], ...options }
+  try {
+    return jwt.verify(token, process.env.JWT_SECRET, settings)
+  } catch (error) {
+    const previous = process.env.JWT_SECRET_PREVIOUS
+    if (!previous || error.message !== 'invalid signature') throw error
+    return jwt.verify(token, previous, settings)
+  }
+}
+
 // Random single-use token for password reset. Only the hash is stored, so a database leak cannot be used to reset accounts.
 export function createResetToken() {
   const token = randomBytes(32).toString('hex')
@@ -15,7 +30,7 @@ export function unsubscribeToken(email) {
 }
 
 export function readUnsubscribeToken(token) {
-  const payload = jwt.verify(token, process.env.JWT_SECRET)
+  const payload = verifyToken(token)
   if (payload.purpose !== 'unsubscribe' || !payload.email) throw new Error('Invalid token')
   return payload.email
 }

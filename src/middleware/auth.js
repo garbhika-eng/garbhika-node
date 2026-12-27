@@ -1,21 +1,27 @@
-import jwt from 'jsonwebtoken'
 import User from '../models/User.js'
 import { verified } from '../services/verification.js'
 import { hasAdminPermission, permissionForAdminRequest } from '../services/admin-permissions.js'
+import { verifyToken, ACCESS_CLAIMS } from '../services/tokens.js'
+import { isPrivileged, needsSecondFactor } from '../services/mfa-policy.js'
+import { securityEvent } from '../services/security-log.js'
 export async function resolveUser(req) {
   const value = req.headers.authorization || ''
   if (!value.startsWith('Bearer ')) return null
   let payload
   try {
-    payload = jwt.verify(value.slice(7), process.env.JWT_SECRET)
-  } catch {
+    payload = verifyToken(value.slice(7), ACCESS_CLAIMS)
+  } catch (error) {
+    // Expiry is routine; anything else means the token was altered or forged.
+    if (error.name !== 'TokenExpiredError') securityEvent(req.ip ? req : null, 'token.rejected', { result: 'denied', details: { reason: error.message } })
     return null
   }
   if (payload.purpose !== 'access') return null
   const user = await User.findById(payload.sub)
   if (!user || payload.version !== (user.tokenVersion || 0)) return null
   if (['suspended','deleted'].includes(user.status)) return null
-  if (['admin','superadmin','staff'].includes(user.role)) return user
+  if (needsSecondFactor(user) && payload.mfa !== true) return null
+  req.auth = payload
+  if (isPrivileged(user)) return user
   if (user.role==='expert' && user.status==='pending') return user
   return verified(user) ? user : null
 }
@@ -78,4 +84,17 @@ export function requireAdminAccess(req, res, next) {
   const permission = permissionForAdminRequest(req.method, req.path, req.params?.resource)
   if (permission && hasAdminPermission(req.user.adminPermissions, permission)) return next()
   return res.status(403).json({ message: 'Your staff account does not have access to this action.' })
+}
+
+// Money, access and policy changes need a sign-in from the last few minutes, not just a live session.
+const reauthSeconds = () => Math.max(1, Number(process.env.REAUTH_MAX_AGE_MINUTES) || 15) * 60
+export function assertRecentAuth(req) {
+  const at = req.auth?.at ?? req.auth?.iat
+  if (at && Date.now() / 1000 - at <= reauthSeconds()) return
+  const message = 'Please confirm it’s you to continue.'
+  throw Object.assign(new Error(message), { status: 403, userMessage: message, code: 'reauth_required', method: req.user.mfaEnabled ? 'code' : 'password' })
+}
+export function requireRecentAuth(req, _res, next) {
+  assertRecentAuth(req)
+  next()
 }

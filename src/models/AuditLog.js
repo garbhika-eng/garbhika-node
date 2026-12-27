@@ -12,4 +12,7 @@ const auditLogSchema = new mongoose.Schema(
   { timestamps: { createdAt: true, updatedAt: false } }
 )
 
+// The audit screen lists the newest first; without this every visit sorts the whole history.
+auditLogSchema.index({ createdAt: -1 })
+
 export default mongoose.model('AuditLog', auditLogSchema)

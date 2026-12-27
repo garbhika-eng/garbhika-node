@@ -1,0 +1,14 @@
+title = "Garbhika"
+[extend]
+useDefault = true
+[[allowlists]]
+description = "Throwaway values used only by the automated tests"
+paths = ['''^(test|integration)/''']
+[[allowlists]]
+description = "Code that reads the password field of a request, not a stored credential"
+regexTarget = "line"
+regexes = ['''req\.body\.password''']
+[[allowlists]]
+description = "Made-up passwords of the accounts the audit scripts create in throwaway databases"
+regexTarget = "line"
+regexes = ['''Meadow-Lantern-42''', '''Load-Lantern-4821''']
