@@ -90,7 +90,7 @@ bookingSchema.index(
 bookingSchema.index({ expert: 1, dateKey: 1, status: 1 })
 bookingSchema.index({ expert: 1, startAt: 1, status: 1 })
 bookingSchema.index({ mother: 1, status: 1, startAt: 1, endAt: 1 })
-// For the other lookups the API and its background work make (see audit/api/query-plans.mjs).
+// For the other lookups the API and its background work make.
 bookingSchema.index({ user: 1, preferredDate: -1 }, { sparse: true })
 bookingSchema.index({ createdAt: -1 })
 bookingSchema.index({ service: 1 }, { sparse: true })

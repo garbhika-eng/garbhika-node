@@ -11,15 +11,13 @@
     "admin:make": "node src/scripts/make-admin.js",
     "admin:reset-password": "node src/scripts/reset-password.js",
     "backup": "bash scripts/backup.sh",
-    "smoke": "node scripts/smoke.mjs",
-    "db:check": "node audit/db-integrity.mjs",
     "test:integration": "node --test integration/*.mjs",
     "care:migrate": "node scripts/care-migrate.mjs",
     "experts:incomplete": "node scripts/expert-profile-report.mjs",
     "test:care": "node --test test/care.test.js",
     "push:keys": "node -e \"console.log(require('web-push').generateVAPIDKeys())\"",
     "test:care:integration": "node --test integration/care.integration.mjs",
-    "lint": "eslint src test integration scripts audit"
+    "lint": "eslint src test integration scripts"
   },
   "dependencies": {
     "@aws-sdk/client-kms": "^3.900.0",

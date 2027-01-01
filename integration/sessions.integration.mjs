@@ -2,7 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import request from 'supertest'
-import { createWorld, quiet } from '../audit/api/world.mjs'
+import { createWorld, quiet } from './helpers/world.mjs'
 import { createResetToken } from '../src/services/tokens.js'
 
 test('sessions and account changes', { timeout: 120000 }, async t => {

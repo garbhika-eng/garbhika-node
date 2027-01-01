@@ -1,3 +1,2 @@
 # Linux reads these; Windows line endings would break them.
 *.sh text eol=lf
-deploy/** text eol=lf

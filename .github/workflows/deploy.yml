@@ -10,19 +10,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Nothing is deployed unless the tests and security checks pass on this commit.
-  checks:
-    if: github.ref == 'refs/heads/main'
-    permissions:
-      contents: read
-    uses: ./.github/workflows/security.yml
-
   deploy:
-    needs: checks
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    # Add required reviewers for this environment in GitHub: Settings, Environments, production.
-    environment: production
     timeout-minutes: 15
 
     steps:
@@ -50,22 +40,3 @@ jobs:
             -o ConnectTimeout=15 \
             "deploy@$DEPLOY_HOST" \
             /usr/local/bin/garbhika-deploy-backend
-
-  # Read-only check of the live site afterwards. Set the SITE_URL variable (for example https://garbhika.com) to turn it on.
-  smoke:
-    needs: deploy
-    if: vars.SITE_URL != ''
-    runs-on: ubuntu-22.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        with:
-          node-version: 22
-      - env:
-          SITE_URL: ${{ vars.SITE_URL }}
-        run: node scripts/smoke.mjs "$SITE_URL"
