@@ -4,7 +4,7 @@ import { reservedMinutes, slotWriteError } from './booking-slots.js'
 import { requireMotherBookingProfile } from './mother-profile.js'
 import {credentialBlock} from './credentials.js'
 import mongoose from 'mongoose'
-import { googleBusy, hasMeetCalendar } from './google.js'
+import { googleBusy, hasMeetCalendar, canHoldCalls } from './google.js'
 import { transaction } from './transactions.js'
 export { transaction } from './transactions.js'
 import { emitUser } from './realtime.js'
@@ -57,7 +57,7 @@ async function availableExpert(expertId, now, session, reschedule = false) {
   assert(expert && !credentialBlock(expert, now), 'Expert is unavailable.', 409)
   // Existing appointments can still be moved; only new ones need a complete profile.
   assert(reschedule || profileCompletion(expert).complete, 'This expert is completing their profile and is not taking new appointments yet.', 409)
-  assert(hasMeetCalendar(expert), 'Expert must connect Google Calendar before appointments can be booked.', 409)
+  assert(canHoldCalls(expert), 'Video calls are not set up yet, so this session cannot be booked. Please contact Garbhika.', 409)
   assert(await User.exists({ _id: expertId, status: 'active' }).session(session || null), 'Expert account is unavailable.', 409)
   return expert
 }
@@ -184,7 +184,7 @@ export async function createBooking(user,input,{welcome=false,createdBy=null}={}
   const busy = input.mode==='instant' ? await googleBusy(service.expert, bookingDay(input.startAt)) : undefined
   const booking=await transaction(async session=>{
     await lockParticipants(service.expert,user.id,session)
-    await availableExpert(service.expert,Date.now(),session)
+    const host=await availableExpert(service.expert,Date.now(),session)
     let slot={dateKey:input.date,timeSlot:'request-'+new mongoose.Types.ObjectId(),startAt:undefined,endAt:undefined}
     if(input.mode==='instant'){await Booking.updateMany({expert:service.expert,status:'held',holdUntil:{$lte:new Date()}},{$set:{status:'expired','payment.refundFraction':1,'payment.refundState':'pending'}},{session});slot=await checkSlot(service,input.startAt,session,{motherId:user.id,busy})}
     const instantCredit=input.mode==='instant'&&input.paymentKind==='credit',instantFree=welcome&&input.paymentKind==='welcome'
@@ -212,7 +212,7 @@ export async function createBooking(user,input,{welcome=false,createdBy=null}={}
         preferredDate: startAt || new Date(input.date + 'T12:00:00+05:30'),
         dateKey, timeSlot, startAt, endAt, reservedMinutes,
         durationMin: service.durationMin,
-        meeting: newMeeting(),
+        meeting: hasMeetCalendar(host) ? newMeeting() : undefined,
         status: input.mode === 'request' ? 'requested' : confirmed ? 'confirmed' : 'held',
         holdUntil: input.mode === 'instant' && !confirmed ? new Date(Date.now() + 10 * MIN) : undefined,
         request: input.mode === 'request' ? {
@@ -270,6 +270,7 @@ export async function confirmRequest(b,startAt,{chosenByMother=false}={}) {
     if (credit) assert((await Mother.updateOne({user:b.mother,credits:{$gt:0}},{$inc:{credits:-1}},{session})).modifiedCount,'Mother has no remaining credits.',409)
     else if(current.payment.kind!=='bypass')assert(['authorized','captured','mock_authorized'].includes(current.payment.status),'Payment authorization has not arrived. Ask the mother to complete checkout.',409)
     const confirmed = credit || current.payment.kind === 'bypass' || current.payment.captured
+    const meet = hasMeetCalendar(slot.expert)
     try {
       const claimed = await Booking.findOneAndUpdate({
         _id: current.id, status: current.status, updatedAt: current.updatedAt,
@@ -277,11 +278,11 @@ export async function confirmRequest(b,startAt,{chosenByMother=false}={}) {
         'payment.captured': current.payment.captured ?? { $exists: false },
       }, { $set: {
         startAt: slot.startAt, endAt: slot.endAt, preferredDate: slot.startAt, dateKey: slot.dateKey, timeSlot: slot.timeSlot,
-        reservedMinutes: slot.reservedMinutes, meeting: newMeeting(),
+        reservedMinutes: slot.reservedMinutes, ...(meet ? { meeting: newMeeting() } : {}),
         status: confirmed ? 'confirmed' : 'held',
         ...(confirmed ? {} : { holdUntil: new Date(Date.now() + 10 * MIN) }),
         ...(credit ? {'payment.creditUsed': true, 'payment.captured': true, 'payment.status': 'credit_used'} : {}),
-      } }, { returnDocument: 'after', session })
+      }, ...(meet ? {} : { $unset: { meeting: 1 } }) }, { returnDocument: 'after', session })
       assert(claimed, 'Request already resolved. Refresh and retry.', 409)
       return claimed
     } catch (error) {

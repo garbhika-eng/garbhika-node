@@ -326,7 +326,7 @@ Open the session and choose to cancel. Read the note shown on the screen before 
 If you cannot do what you need, [contact us](/contact-us/) before the session time.`],
   ['join-your-session', 'Booking sessions', 'Join your online session', 'Where to find your meeting link.', `## Your link
 
-When the meeting link is ready it appears on the session in your dashboard as **Join Google Meet**. Garbhika also emails it to you. Until then the session shows that the link is pending.
+Your session appears in your dashboard with a **Join session** button, which opens 10 minutes before the start. If it shows **Join Google Meet** instead, Garbhika also emails you that link.
 
 ## Before you join
 

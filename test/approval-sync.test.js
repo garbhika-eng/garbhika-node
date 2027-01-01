@@ -11,6 +11,8 @@ import AuditLog from '../src/models/AuditLog.js'
 import { Expert, Service, Availability, Notification, Job } from '../src/care/models.js'
 import {completeFields} from './complete-profile.js'
 import { ACCESS_CLAIMS } from '../src/services/tokens.js'
+// These tests cover the Google features, which are off unless switched on.
+process.env.GOOGLE_ENABLED = 'true'
 const profile=()=>({...completeFields('100000000000000000000009'),verification:{status:'approved',documentPolicyVersion:2,documents:['identity','degree','registration','insurance'].map(kind=>({kind,status:'verified',expiresOn:'2099-12-31'}))},accepting:true})
 const service={title:'Prenatal consultation',type:'guidance',active:true,durationMin:45,priceInr:1200}
 const hours={weekly:[{dow:1,start:'09:00',end:'17:00'}],allowInstant:true,allowRequests:true}

@@ -17,6 +17,8 @@ import { encrypt } from '../src/care/security.js'
 import { createBooking } from '../src/care/booking.js'
 import { permissionForAdminRequest, ADMIN_PERMISSION_KEYS } from '../src/services/admin-permissions.js'
 import { ACCESS_CLAIMS } from '../src/services/tokens.js'
+// These tests cover the Google features, which are off unless switched on.
+process.env.GOOGLE_ENABLED = 'true'
 
 let db, app, mother, intruder, expert, rival, admin, staff, service, ip = 0
 const originalFetch = global.fetch

@@ -17,7 +17,9 @@ export async function roomFor(booking) {
   const name='garbhika-'+booking.id
   if(booking.roomUrl)return {name,url:booking.roomUrl}
   let room
-  try {room=await daily('/rooms',{name,privacy:'private',properties:{exp:Math.floor((+booking.endAt+3600000)/1000),enable_recording:false,max_participants:2,enable_prejoin_ui:true}})}
-  catch(error) {if(error.status!==502)throw error;room=await daily('/rooms/'+name)}
+  const exp=Math.floor((+booking.endAt+3600000)/1000)
+  try {room=await daily('/rooms',{name,privacy:'private',properties:{exp,enable_recording:false,max_participants:2,enable_prejoin_ui:true}})}
+  // The room may exist from an earlier time for this booking, so its closing time is set again.
+  catch(error) {if(error.status!==502)throw error;room=await daily('/rooms/'+name,{properties:{exp}})}
   booking.roomUrl=room.url;booking.roomId=name;await booking.save();return room
 }

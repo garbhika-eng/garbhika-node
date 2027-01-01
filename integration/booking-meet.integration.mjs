@@ -14,6 +14,8 @@ import { deliver } from '../src/care/jobs.js'
 import { reconcileMeetingJobs } from '../src/care/booking-meet.js'
 import { reservedMinutes } from '../src/care/booking-slots.js'
 import { ACCESS_CLAIMS } from '../src/services/tokens.js'
+// These tests cover the Google features, which are off unless switched on.
+process.env.GOOGLE_ENABLED = 'true'
 
 test('overlapping transactional bookings, Google Meet retries, Garbhika emails, reschedule and cancellation', { timeout: 90000 }, async t => {
   process.env.JWT_SECRET = 'garbhika-booking-integration-test-secret'

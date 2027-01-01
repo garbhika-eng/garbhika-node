@@ -1,10 +1,11 @@
 import {completeProfileQuery,profileCompletion,publicPhotoPath} from './profile-completion.js'
 import {bookingReadiness} from './bookability.js'
-import {hasMeetCalendar} from './google.js'
+import {canHoldCalls} from './google.js'
 import {scheduledOn,scheduleLabel} from './schedules.js'
 import {weeklyAdherence as adherence} from './schedules.js'
 import { Router } from 'express'
 import {loadCarePolicy} from './configuration.js'
+import {googleStatus,googleSignInEnabled,googleMeetEnabled,googleSignInConfigured,googleMeetConfigured} from '../config/features.js'
 import mongoose from 'mongoose'
 import User from '../models/User.js'
 import Booking from '../models/Booking.js'
@@ -12,7 +13,7 @@ import AuditLog from '../models/AuditLog.js'
 import { requireAuth, requireRole, requireExpertWorkspaceRead, isReadOnlyExpert, requireAdminAccess, requireRecentAuth } from '../middleware/auth.js'
 import { accountLimit } from '../middleware/limits.js'
 import { assert, clean } from '../utils/validation.js'
-import { Mother, Expert, Service, Availability, Note, Task, TaskCheck, Journal, LiveNote, RefundRequest, Settings, Payout, Thread, Group, AccessLog, CommunityPost, Message } from './models.js'
+import { Mother, Expert, Service, Availability, Note, Task, TaskCheck, Journal, LiveNote, RefundRequest, Settings, Payout, Thread, Group, AccessLog, CommunityPost, Message, Job } from './models.js'
 import { requireMotherBookingProfile } from './mother-profile.js'
 import { alert, slotsFor, refundBooking, transaction, motherFor, createBooking, activeExpertIds } from './booking.js'
 import { cancellationPolicy, DAY, istDate } from './policy.js'
@@ -114,6 +115,20 @@ router.get('/admin/care/overview',...admin,async(req,res)=>{
  }
  const payoutRows=await Payout.find().select('gross fee');const netRevenue=payoutRows.reduce((s,p)=>s+p.fee,0)
  res.json({mothers:await User.countDocuments({role:{$in:['user','mother']},status:'active'}),...await verifiedExpertCounts(active),sessions:rows.filter(b=>!dead.includes(b.status)).length,gmv,refundsInr,netRevenue,byService,confirmRate:requests.length?Math.round(requests.filter(b=>['confirmed','in_progress','completed'].includes(b.status)).length/requests.length*100):0,noShowRate:terminal.length?Math.round(terminal.filter(b=>b.status.startsWith('no_show')).length/terminal.length*100):0,pendingExperts:await Expert.countDocuments({'verification.status':'pending'}),pendingRequests:requests.filter(b=>['requested','proposed'].includes(b.status)).length,refunds:await RefundRequest.countDocuments({status:'pending'}),...queue})
+})
+// The two Google switches: sign-in with Google, and Google Calendar with Meet.
+router.put('/admin/care/settings/google',...admin,requireRole('superadmin'),requireRecentAuth,async(req,res)=>{
+ const {signIn,meet}=req.body
+ assert([signIn,meet].every(v=>v===undefined||typeof v==='boolean')&&(signIn!==undefined||meet!==undefined),'Choose on or off.')
+ assert(signIn!==true||googleSignInConfigured(),'Add GOOGLE_SIGN_IN_CLIENT_ID to the server settings first, then switch this on.',409)
+ assert(meet!==true||googleMeetConfigured(),'Add GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and GOOGLE_REDIRECT_URI to the server settings first, then switch this on.',409)
+ await loadCarePolicy(true)
+ const old={signIn:googleSignInEnabled(),meet:googleMeetEnabled()},value={...old,...(signIn===undefined?{}:{signIn}),...(meet===undefined?{}:{meet})}
+ await Settings.updateOne({key:'googleFeatures'},{$set:{value}},{upsert:true});await loadCarePolicy(true)
+ // Sessions still waiting for a Meet link move to the built-in call straight away.
+ if(old.meet&&!value.meet)await Job.updateMany({type:'meet',doneAt:null},{$set:{dueAt:new Date()}})
+ await audit(req,'settings.google','googleFeatures',old,value,clean(req.body.reason)||'Google switch changed')
+ res.json({google:googleStatus()})
 })
 router.put('/admin/care/settings',...admin,requireRole('superadmin'),requireRecentAuth,async(req,res)=>{
  const {key,value}=req.body
@@ -239,7 +254,7 @@ router.get('/experts', async (req, res) => {
   const items = await mapLimited(listed, 8, async e => {
     const key = String(e.user._id)
     const offered = servicesByExpert.get(key) || []
-    const readiness = bookingReadiness(e, e.user, offered, availabilityByExpert.get(key), Date.now(), hasMeetCalendar(e))
+    const readiness = bookingReadiness(e, e.user, offered, availabilityByExpert.get(key), Date.now(), canHoldCalls(e))
     let nextAvailable = null
     if (includeAvailability && readiness.listed && readiness.modes.instant) {
       for (const service of offered) {

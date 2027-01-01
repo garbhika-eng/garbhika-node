@@ -1,6 +1,7 @@
 import { createPublicKey } from 'node:crypto'
 import jwt from 'jsonwebtoken'
 import { assert, validEmail } from '../utils/validation.js'
+import { googleSignInEnabled } from '../config/features.js'
 
 const issuer = ['https://accounts.google.com', 'accounts.google.com']
 const jwksUrl = 'https://www.googleapis.com/oauth2/v3/certs'
@@ -9,7 +10,7 @@ let expiresAt = 0
 let fetchingKeys
 
 export function googleLoginClientId() {
-  return process.env.GOOGLE_SIGN_IN_CLIENT_ID?.trim() || ''
+  return googleSignInEnabled() ? process.env.GOOGLE_SIGN_IN_CLIENT_ID?.trim() || '' : ''
 }
 
 async function signingKeys() {

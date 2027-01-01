@@ -16,6 +16,8 @@ import { slotsFor } from '../src/care/booking.js'
 import { encrypt } from '../src/care/security.js'
 import { completeFields } from './complete-profile.js'
 import { ACCESS_CLAIMS } from '../src/services/tokens.js'
+// These tests cover the Google features, which are off unless switched on.
+process.env.GOOGLE_ENABLED = 'true'
 
 process.env.JWT_SECRET = 'expert-photo-test-key-at-least-32-characters'
 delete process.env.AWS_S3_BUCKET

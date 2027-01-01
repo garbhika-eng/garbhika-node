@@ -10,6 +10,8 @@ import User from '../src/models/User.js'
 import { Availability, Expert, Group, Service } from '../src/care/models.js'
 import { encrypt } from '../src/care/security.js'
 import { checkSlot, slotsFor } from '../src/care/booking.js'
+// These tests cover the Google features, which are off unless switched on.
+process.env.GOOGLE_ENABLED = 'true'
 
 test('the fast expert directory avoids Google lookups while live slots honor calendar conflicts and daily limits', { timeout: 90000 }, async t => {
   process.env.JWT_SECRET = 'garbhika-directory-test-secret'

@@ -3,6 +3,8 @@ import mongoose from 'mongoose'
 import { LoginThrottle } from './services/login-throttle.js'
 import { RateCounter } from './services/limit-store.js'
 import { checkLimitSettings } from './config/limits.js'
+import { googleMeetEnabled, videoConfigured } from './config/features.js'
+import { loadCarePolicy } from './care/configuration.js'
 import { SignupDecoy } from './services/signup-decoy.js'
 import { SecurityEvent } from './services/security-log.js'
 import { configurationWarnings } from './config/security-checks.js'
@@ -77,6 +79,8 @@ async function start() {
   await SecurityEvent.createIndexes()
   await Refresh.createIndexes()
   await provisionAdmin()
+  await loadCarePolicy(true)
+  if (!googleMeetEnabled() && !videoConfigured()) logger.warn('Video calls are not set up: experts cannot be booked until DAILY_API_KEY is set.')
   const stopJobs = await startJobs()
   // Set HOST=127.0.0.1 behind a reverse proxy on the same machine so the port is not reachable from outside.
   const host = process.env.HOST

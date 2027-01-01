@@ -14,6 +14,8 @@ import * as M from '../src/care/models.js'
 import { encrypt } from '../src/care/security.js'
 import { createBooking } from '../src/care/booking.js'
 import { ACCESS_CLAIMS } from '../src/services/tokens.js'
+// These tests cover the Google features, which are off unless switched on.
+process.env.GOOGLE_ENABLED = 'true'
 
 let db, app, mother, expert, other, admin, owner, service, otherService, ip = 0
 const originalFetch = global.fetch

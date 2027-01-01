@@ -3,6 +3,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import request from 'supertest'
 import { createWorld, quiet } from '../audit/api/world.mjs'
+// These tests cover the Google features, which are off unless switched on.
+process.env.GOOGLE_ENABLED = 'true'
 
 test('booking edge cases', { timeout: 120000 }, async t => {
   quiet()

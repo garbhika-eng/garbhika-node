@@ -8,11 +8,18 @@ import { encrypt, decrypt } from './security.js'
 import { verifyToken } from '../services/tokens.js'
 import { assert } from '../utils/validation.js'
 import { transaction } from './transactions.js'
+import { googleMeetEnabled, videoConfigured } from '../config/features.js'
+// True when this expert's sessions get a Google Meet link. Everyone else meets in the built-in call.
 export function hasMeetCalendar(profile) {
+ if (!googleMeetEnabled()) return false
  try { return Boolean(profile?.googleCipher && decrypt(profile.googleCipher)?.calendarId) } catch { return false }
 }
 
+// An expert can take bookings once there is some way to hold the call.
+export const canHoldCalls = profile => hasMeetCalendar(profile) || videoConfigured()
+
 const router = Router()
+const unavailable = 'Google Calendar is switched off for now. Sessions use the Garbhika video call.'
 const cache = new Map()
 const busyInFlight = new Map()
 const refreshingCalendars = new Map()
@@ -76,10 +83,11 @@ function protectedCalendar(expert) {
 
 router.get('/expert/google/status', requireAuth, requireExpertWorkspaceRead, async (req, res) => {
   const connection = await expertCalendar(req.user.id)
-  res.json({ connected: Boolean(connection), canCreateMeet: Boolean(connection?.credentials.calendarId) })
+  res.json({ enabled: googleMeetEnabled(), connected: Boolean(connection), canCreateMeet: googleMeetEnabled() && Boolean(connection?.credentials.calendarId) })
 })
 
 router.get('/expert/google/connect', requireAuth, requireRole('expert'), async (req, res) => {
+  assert(googleMeetEnabled(), unavailable, 503)
   assert(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET && process.env.GOOGLE_REDIRECT_URI,
     'Configure Google OAuth client and redirect URI.', 503)
   const state = jwt.sign({ sub: req.user.id, purpose: 'google-calendar', version: req.user.tokenVersion || 0 },
@@ -114,6 +122,7 @@ router.get('/expert/google/callback', (req, res) => {
 })
 
 router.post('/expert/google/complete', requireAuth, requireRole('expert'), async (req, res) => {
+  assert(googleMeetEnabled(), unavailable, 503)
   try {
     await connectCalendar(req)
     res.json({ connected: true })
@@ -180,6 +189,7 @@ router.post('/expert/google/disconnect', requireAuth, requireRole('expert'), asy
 })
 
 export async function googleBusy(expertId, date) {
+  if (!googleMeetEnabled()) return []
   const cacheKey = String(expertId) + ':' + date
   const previous = cache.get(cacheKey)
   if (previous && previous.expiresAt > Date.now()) return previous.items
@@ -190,17 +200,15 @@ export async function googleBusy(expertId, date) {
 
 async function readBusy(expertId, date, cacheKey) {
   const connection = await expertCalendar(expertId)
-  assert(connection?.credentials.calendarId, 'Expert must connect Google Calendar before appointments can be booked.', 409)
-  let items = []
-  if (connection) {
-    const from = new Date(date + 'T00:00:00+05:30')
-    const to = new Date(+from + 86400000)
-    const { ok, data } = await google('/freeBusy', await accessToken(connection), {
-      method: 'POST', body: { timeMin: from.toISOString(), timeMax: to.toISOString(), items: [{ id: 'primary' }] },
-    })
-    assert(ok && !data.calendars?.primary?.errors, 'Could not verify Google Calendar availability. Retry or reconnect the calendar.', 503)
-    items = data.calendars?.primary?.busy || []
-  }
+  // Without a connected calendar there is nothing to check: Garbhika's own availability applies.
+  if (!connection?.credentials.calendarId) return []
+  const from = new Date(date + 'T00:00:00+05:30')
+  const to = new Date(+from + 86400000)
+  const { ok, data } = await google('/freeBusy', await accessToken(connection), {
+    method: 'POST', body: { timeMin: from.toISOString(), timeMax: to.toISOString(), items: [{ id: 'primary' }] },
+  })
+  assert(ok && !data.calendars?.primary?.errors, 'Could not verify Google Calendar availability. Retry or reconnect the calendar.', 503)
+  const items = data.calendars?.primary?.busy || []
   cache.set(cacheKey, { expiresAt: Date.now() + 30000, items })
   if (cache.size > 500) cache.delete(cache.keys().next().value)
   return items

@@ -33,7 +33,9 @@ export async function deliver(job) {
     const live = ['confirmed','in_progress'].includes(b.status)
     const participant = [b.mother?._id, b.expert?._id].some(id => String(id) === String(user.id))
     const join = live && +b.endAt > Date.now() && participant && b.meeting?.url
-      ? `\nJoin Google Meet: ${b.meeting.url}` : ''
+      ? `\nJoin Google Meet: ${b.meeting.url}`
+      : live && +b.endAt > Date.now() && participant && !b.meeting?.revision
+        ? '\nJoin the video call from your Garbhika dashboard. It opens 10 minutes before the start.' : ''
     const duration = b.durationMin ? `\nDuration: ${b.durationMin} minutes` : ''
     details=`\n\nConsultation: ${service}\nExpert: ${expertName}\nTime (IST): ${date}${duration}\nStatus: ${b.status}\n${payment}\nReference: ${b.id}${join}`
    }

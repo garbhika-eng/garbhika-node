@@ -2,6 +2,7 @@ import { Types } from 'mongoose'
 import Booking from '../models/Booking.js'
 import { Job } from './models.js'
 import { deleteSessionEvent, sessionMeetUrl } from './google.js'
+import { googleMeetEnabled } from '../config/features.js'
 
 const active = ['confirmed', 'in_progress']
 const titles = { confirmed: 'Session confirmed', rescheduled: 'Session rescheduled', reassigned: 'Your session expert has changed' }
@@ -45,6 +46,16 @@ export async function syncMeeting({ bookingId, revision }, alert) {
   if (!booking) return
 
   let url = booking.meeting.url
+  // Google was switched off before this link was made: the session moves to the built-in call.
+  if (!url && !googleMeetEnabled()) {
+    const moved = await Booking.updateOne(current, { $unset: { meeting: 1 } })
+    if (!moved.matchedCount) return
+    for (const user of [booking.mother, booking.expert]) {
+      await alert(user, 'booking.' + booking.meeting.notice, titles[booking.meeting.notice],
+        'Your session details are ready. Join from your Garbhika dashboard.', { bookingId }, `meet:${revision}:${user}`)
+    }
+    return
+  }
   if (!url) {
     url = await sessionMeetUrl(booking)
     const saved = await Booking.updateOne(current, { $set: { 'meeting.state': 'ready', 'meeting.url': url } })

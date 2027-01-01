@@ -14,6 +14,8 @@ import {adherence} from '../src/care/enhancements.js'
 import {decrypt,encrypt} from '../src/care/security.js'
 import {createBooking,availabilityFor} from '../src/care/booking.js'
 import { ACCESS_CLAIMS } from '../src/services/tokens.js'
+// These tests cover the Google features, which are off unless switched on.
+process.env.GOOGLE_ENABLED = 'true'
 let db,app,mother,expert,admin,owner,service
 const originalFetch=global.fetch
 const token=u=>jwt.sign({sub:u.id,purpose:'access',version:0},process.env.JWT_SECRET,{ expiresIn: '15m', ...ACCESS_CLAIMS })

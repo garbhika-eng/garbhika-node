@@ -2,7 +2,7 @@ import {profileCompletion,assertCompleteProfile,incompleteProfileError} from './
 import { guardPassword } from '../services/login-throttle.js'
 import {resolveUser} from '../middleware/auth.js'
 import { newMeeting, retireMeeting } from './booking-meet.js'
-import { googleBusy, hasMeetCalendar } from './google.js'
+import { googleBusy, hasMeetCalendar, canHoldCalls } from './google.js'
 import { slotWriteError } from './booking-slots.js'
 import {applicationChecklist} from './onboarding.js'
 import {scheduledOn,scheduleLabel} from './schedules.js'
@@ -10,6 +10,7 @@ import {bookingReadiness} from './bookability.js'
 import {hasAdminPermission} from '../services/admin-permissions.js'
 import {credentialBlock,applicationDocumentSpecs,matchesApplicationDocument,expertServiceTypes} from './credentials.js'
 import {loadCarePolicy} from './configuration.js'
+import {googleStatus} from '../config/features.js'
 import { Router } from 'express'
 import { emitUser, disconnectUser } from './realtime.js'
 import { assertNewPassword } from '../services/passwords.js'
@@ -164,11 +165,13 @@ router.post('/bookings/:id/reschedule',...mother,async(req,res)=>{
    await lockParticipants(service.expert,b.mother,session)
    const slot = await checkSlot(service, req.body.startAt, session, { ignoreId: b.id, reschedule: true, motherId:b.mother,busy })
    assert(+slot.startAt !== +b.startAt, 'Choose a different time.')
+   const meet = hasMeetCalendar(slot.expert)
    try { return await Booking.findOneAndUpdate({
      _id: b.id, status: 'confirmed', expert: b.expert, startAt: b.startAt, rescheduled: { $ne: true },
-   }, { ...retireMeeting(b), $set: {
+   // The video room is opened again so that it stays open until the new end time.
+   }, { ...retireMeeting(b), $unset: { roomUrl: 1, roomId: 1, ...(meet ? {} : { meeting: 1 }) }, $set: {
      startAt: slot.startAt, endAt: slot.endAt, preferredDate: slot.startAt, dateKey: slot.dateKey, timeSlot: slot.timeSlot,
-     reservedMinutes: slot.reservedMinutes, rescheduled: true, meeting: newMeeting('rescheduled'),
+     reservedMinutes: slot.reservedMinutes, rescheduled: true, ...(meet ? { meeting: newMeeting('rescheduled') } : {}),
    } }, { returnDocument: 'after',session })
    } catch (error) { slotWriteError(error) }
  })
@@ -203,7 +206,7 @@ router.get('/expert/profile/booking-readiness',...expert,async(req,res)=>{
  const profile=await Expert.findOne({user:req.user.id}).select('+googleCipher');assert(profile,'Expert profile not found.',404)
  const services=await Service.find({expert:req.user.id})
  const availability=await Availability.findOne({expert:req.user.id})
- res.set('Cache-Control','no-store').json(bookingReadiness(profile,req.user,services,availability,Date.now(),hasMeetCalendar(profile)))
+ res.set('Cache-Control','no-store').json(bookingReadiness(profile,req.user,services,availability,Date.now(),canHoldCalls(profile)))
 })
 router.get('/expert/profile',...expert,async(req,res)=>{
  const profile=await Expert.findOne({user:req.user.id})
@@ -461,11 +464,12 @@ router.post('/admin/bookings/:id/reassign',...admin,async(req,res)=>{
  const updated=await transaction(async session=>{
    await lockParticipants(s.expert,b.mother,session)
    const slot=await checkSlot(s,b.startAt,session,{ignoreId:b.id,reschedule:true,motherId:b.mother,busy})
+   const meet = hasMeetCalendar(slot.expert)
    try { return await Booking.findOneAndUpdate({
      _id: b.id, status: 'confirmed', expert: b.expert, startAt: b.startAt,
-   }, { ...retireMeeting(b), $set: {
+   }, { ...retireMeeting(b), ...(meet ? {} : { $unset: { meeting: 1 } }), $set: {
      expert: s.expert, expertKey: String(s.expert), expertId: String(s.expert), expertName,
-     service: s.id, reservedMinutes: slot.reservedMinutes, meeting: newMeeting('reassigned'),
+     service: s.id, reservedMinutes: slot.reservedMinutes, ...(meet ? { meeting: newMeeting('reassigned') } : {}),
    } }, { returnDocument: 'after',session })
    } catch (error) { slotWriteError(error) }
  })
@@ -566,7 +570,7 @@ router.patch('/admin/reported-messages/:id',...admin,async(req,res)=>{
  assert(msg,'Reported message not found.',404);await audit(req,'reported_message.resolved',msg.id,null,'resolved',req.body.reason);res.json({ok:true})
 })
 router.patch('/admin/reviews/:id',...admin,async(req,res)=>{assert(['visible','removed'].includes(req.body.status)&&clean(req.body.reason),'Choose a moderation decision and reason.');const review=await Review.findByIdAndUpdate(id(req.params.id),{$set:{status:req.body.status},$unset:{reportReason:1}},{returnDocument: 'after'});assert(review,'Review not found.',404);await recalculateRating(review.expert);await audit(req,'review.moderate',review.id,null,req.body.status,req.body.reason);await alert(review.mother,'review.moderated','Review moderation update',clean(req.body.reason));res.json({ok:true})})
-router.get('/admin/care/settings',...admin,async(req,res)=>res.json({items:await Settings.find(),templates:await CareTemplate.find(),plans,redFlags}))
+router.get('/admin/care/settings',...admin,async(req,res)=>{await loadCarePolicy(true);res.json({items:await Settings.find({key:{$ne:'googleFeatures'}}),templates:await CareTemplate.find(),plans,redFlags,google:googleStatus()})})
 router.get('/admin/care/groups',...admin,async(req,res)=>list(res,Group,{},req,{path:'host',select:'name'}))
 router.patch('/admin/care/groups/:id',...admin,async(req,res)=>{assert(['live','rejected'].includes(req.body.status),'Choose live or rejected.');await transaction(async session=>{const g=await Group.findById(id(req.params.id)).session(session);assert(g,'Group not found.',404);await Expert.updateOne({user:g.host},{$inc:{lockVersion:1}},{session});if(req.body.status==='live'){const end=new Date(+g.startAt+g.durationMin*MIN);assert(!await Booking.exists({expert:g.host,status:{$in:['confirmed','in_progress','held']},startAt:{$lt:end},endAt:{$gt:g.startAt}}).session(session),'Group overlaps an individual booking.',409);assert(!await Group.exists({_id:{$ne:g._id},host:g.host,status:'live',startAt:{$lt:end},$expr:{$gt:[{$add:['$startAt',{$multiply:['$durationMin',MIN]}]},g.startAt]}}).session(session),'Group overlaps another group.',409)}g.status=req.body.status;await g.save({session})});await audit(req,'group.review',req.params.id,null,req.body.status,req.body.reason||'Group review');res.json({ok:true})})
 router.get('/admin/care/payouts',...admin,async(req,res)=>list(res,Payout,{},req,{path:'expert',select:'name email'}))

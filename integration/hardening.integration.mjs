@@ -42,6 +42,8 @@ import receiptRoutes from '../src/care/receipts.js'
 import channelRoutes from '../src/care/channels.js'
 import googleRoutes from '../src/care/google.js'
 import expertPhotoRoutes from '../src/care/expert-photo.js'
+// These tests cover the Google features, which are off unless switched on.
+process.env.GOOGLE_ENABLED = 'true'
 
 let db, app, mother, second, expert, boss, desk, service, ip = 0
 const originalFetch = global.fetch

@@ -1,4 +1,6 @@
 import onboardingRoutes from './care/onboarding.js'
+import { googleSignInEnabled, googleMeetEnabled, googleMeetConfigured } from './config/features.js'
+import { loadCarePolicy } from './care/configuration.js'
 import featureV2Routes from './care/feature-v2.js'
 import express from 'express'
 import { renderSitemap } from './routes/render-sitemap.js'
@@ -85,7 +87,8 @@ export function createApp() {
     const integrations = {
       email: emailReady ? 'configured' : 'not_configured',
       privateDocumentStorage: process.env.AWS_S3_BUCKET ? (privateStorageReady ? 'configured' : 'misconfigured') : 'using_encrypted_database_storage',
-      googleCalendarAndMeet: process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET && process.env.GOOGLE_REDIRECT_URI ? 'configured' : 'not_configured',
+      googleSignIn: googleSignInEnabled() ? 'switched_on' : 'switched_off',
+      googleCalendarAndMeet: !googleMeetEnabled() ? 'switched_off' : googleMeetConfigured() ? 'configured' : 'not_configured',
       payments: process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET ? 'configured' : 'not_configured',
       video: process.env.DAILY_API_KEY ? 'configured' : 'not_configured',
       pushNotifications: process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY ? 'configured' : 'not_configured',
@@ -103,6 +106,11 @@ export function createApp() {
   })
   // The limits are listed, with their settings names, in config/limits.js.
   app.use('/api', broadLimits(staging('GARBHIKA_LOAD_API_LIMIT', 30000) ? Object.fromEntries(['public', 'read', 'write'].map(name => [name, staging('GARBHIKA_LOAD_API_LIMIT', 30000)])) : {}))
+  // The administrator's on/off choices are read again every few seconds, so every server process follows them.
+  app.use('/api', async (_req, _res, next) => {
+    if (mongoose.connection.readyState === 1) await loadCarePolicy().catch(() => {})
+    next()
+  })
   // Limits that guard an action are kept in the database, so they survive restarts and extra processes.
   app.post('/api/inquiries', limiter('inquiry'))
   app.post(['/api/newsletter/subscribe', '/api/community/join'], limiter('subscribe'))
