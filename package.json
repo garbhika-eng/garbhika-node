@@ -20,22 +20,22 @@
     "lint": "eslint src test integration scripts"
   },
   "dependencies": {
-    "@aws-sdk/client-kms": "^3.900.0",
-    "@aws-sdk/client-s3": "^3.900.0",
-    "@aws-sdk/s3-request-presigner": "^3.900.0",
+    "@aws-sdk/client-kms": "^3.1197.0",
+    "@aws-sdk/client-s3": "^3.1197.0",
+    "@aws-sdk/s3-request-presigner": "^3.1197.0",
     "bcryptjs": "^3.0.2",
     "bullmq": "^6.9.3",
     "cors": "^2.8.5",
     "dotenv": "^17.2.2",
-    "express": "^5.1.0",
-    "express-rate-limit": "^8.1.0",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.6",
     "helmet": "^8.1.0",
     "ioredis": "^5.7.0",
     "jsonwebtoken": "^9.0.2",
-    "mongoose": "9.13.5",
+    "mongoose": "9.13.6",
     "morgan": "^1.10.1",
     "nodemailer": "^10.6.3",
-    "sharp": "0.35.5",
+    "sharp": "0.35.6",
     "socket.io": "^4.8.1",
     "web-push": "^3.6.7"
   },
@@ -45,7 +45,7 @@
     "globals": "^16.5.0",
     "mongodb-memory-server": "^12.1.0",
     "socket.io-client": "^4.8.4",
-    "supertest": "^7.1.4"
+    "supertest": "^7.3.2"
   },
   "engines": {
     "node": ">=20.19.0"
